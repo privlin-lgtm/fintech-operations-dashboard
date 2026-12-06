@@ -1,10 +1,20 @@
-from typing import Any
+from typing import Any, NotRequired, TypedDict, Unpack
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.session import add_security_write
 from app.models.audit_log import AuditLog
 from app.repositories.base import BaseRepository
+
+
+class AuditFields(TypedDict):
+    actor_id: UUID | None
+    action: str
+    resource_type: str
+    resource_id: UUID
+    metadata: NotRequired[dict[str, Any] | None]
+    ip_address: NotRequired[str | None]
 
 
 class AuditLogRepository(BaseRepository[AuditLog]):
@@ -17,22 +27,27 @@ class AuditLogRepository(BaseRepository[AuditLog]):
         # Request object through every service method.
         self.ip_address = ip_address
 
-    async def record(
-        self,
-        *,
-        actor_id: UUID | None,
-        action: str,
-        resource_type: str,
-        resource_id: UUID,
-        metadata: dict[str, Any] | None = None,
-        ip_address: str | None = None,
-    ) -> AuditLog:
-        entry = AuditLog(
-            actor_id=actor_id,
-            action=action,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            log_metadata=metadata or {},
-            ip_address=ip_address or self.ip_address,
+    def _entry(self, fields: AuditFields) -> AuditLog:
+        return AuditLog(
+            actor_id=fields["actor_id"],
+            action=fields["action"],
+            resource_type=fields["resource_type"],
+            resource_id=fields["resource_id"],
+            log_metadata=fields.get("metadata") or {},
+            ip_address=fields.get("ip_address") or self.ip_address,
         )
-        return await self.add(entry)
+
+    async def record(self, **fields: Unpack[AuditFields]) -> AuditLog:
+        """Written with the request: rolled back if the request fails."""
+        return await self.add(self._entry(fields))
+
+    def record_security_event(self, **fields: Unpack[AuditFields]) -> None:
+        """Saved whether or not the request succeeds: use
+        it for events recorded on the way to an error (login_failed,
+        access_denied), which record() would lose with the rollback."""
+        entry = self._entry(fields)
+
+        async def _save(session: AsyncSession) -> None:
+            session.add(entry)
+
+        add_security_write(self.session, _save)

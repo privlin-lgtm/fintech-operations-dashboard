@@ -1,4 +1,8 @@
 import pyotp
+import pytest
+
+from app.api.v1.endpoints import auth as auth_endpoints
+from tests.helpers import DEFAULT_PASSWORD
 
 # pytest-asyncio runs in "auto" mode (pyproject.toml) — every async def test
 # here is collected and awaited without needing an explicit marker.
@@ -156,3 +160,25 @@ async def test_unauthenticated_request_is_rejected(client):
     response = await client.get("/api/v1/auth/me")
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize(
+    ("env", "secure"), [("development", False), ("staging", True), ("production", True)]
+)
+async def test_refresh_cookie_secure_flag_outside_development(
+    client, make_user, monkeypatch, env, secure
+):
+    monkeypatch.setattr(auth_endpoints.settings, "app_env", env)
+    await make_user(email="cookie@example.com", password=DEFAULT_PASSWORD)
+
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "cookie@example.com", "password": DEFAULT_PASSWORD},
+    )
+    assert response.status_code == 200
+    cookie = next(
+        value
+        for value in response.headers.get_list("set-cookie")
+        if value.startswith(f"{auth_endpoints.settings.refresh_cookie_name}=")
+    )
+    assert ("secure" in cookie.lower()) is secure

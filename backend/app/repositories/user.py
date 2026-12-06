@@ -2,9 +2,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
+from app.db.session import add_security_write
 from app.models.role import Role
 from app.models.user import User
 from app.repositories.base import BaseRepository
@@ -68,20 +70,29 @@ class UserRepository(BaseRepository[User]):
         await self.session.refresh(user)
         return user
 
-    async def record_failed_login(self, user: User) -> None:
+    def record_failed_login(self, user_id: UUID) -> None:
         """Exponential backoff once the threshold is crossed: base * 2^(n -
         threshold), capped — a few failures behave normally, sustained
         guessing gets slower with every additional attempt instead of a flat
-        lockout window an attacker can just wait out."""
-        user.failed_login_attempts += 1
-        if user.failed_login_attempts >= settings.login_lockout_threshold:
-            overage = user.failed_login_attempts - settings.login_lockout_threshold
-            delay = min(
-                settings.login_lockout_base_seconds * (2**overage),
-                settings.login_lockout_max_seconds,
-            )
-            user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
-        await self.session.flush()
+        lockout window an attacker can just wait out.
+
+        Queued as a security write: the login request that calls this always
+        fails and is rolled back, and the counter has to survive that."""
+
+        async def _save(session: AsyncSession) -> None:
+            user = await session.get(User, user_id, with_for_update=True)
+            if user is None:
+                return
+            user.failed_login_attempts += 1
+            if user.failed_login_attempts >= settings.login_lockout_threshold:
+                overage = user.failed_login_attempts - settings.login_lockout_threshold
+                delay = min(
+                    settings.login_lockout_base_seconds * (2**overage),
+                    settings.login_lockout_max_seconds,
+                )
+                user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
+
+        add_security_write(self.session, _save)
 
     async def reset_failed_login(self, user: User) -> None:
         if user.failed_login_attempts or user.locked_until:

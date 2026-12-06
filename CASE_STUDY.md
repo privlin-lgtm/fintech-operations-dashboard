@@ -126,7 +126,7 @@ Arrived at through an actual audit cycle — JWT security, authorization, inject
 |---|---|
 | **Session security** | Short-lived signed JWT access tokens (30 min, HS256) with a revocation claim; single-use, rotating refresh tokens in httpOnly, path-scoped cookies the client-side JS can never read. |
 | **Authorization** | Two-layer RBAC across five roles (analyst, investigator, team lead, compliance auditor, admin), enforced at both the route and the individual-resource level. |
-| **Secrets at rest** | TOTP MFA secrets Fernet-encrypted under a key kept independent of the JWT signing key; startup guards refuse to boot with a default secret when `APP_ENV=production`. |
+| **Secrets at rest** | TOTP MFA secrets Fernet-encrypted under a key kept independent of the JWT signing key; startup guards refuse to boot with a default secret in any environment other than local development (staging included). |
 | **Injection defense** | Parameterized queries via SQLAlchemy throughout (no raw string interpolation), Pydantic validation at every request boundary, and formula-injection escaping on CSV report exports. |
 | **Abuse resistance** | Per-IP rate limiting on authentication endpoints plus exponential-backoff account lockout after repeated failed logins. |
 | **Auditability** | An insert-only `audit_logs` table capturing every sensitive read, every write, the actor's IP address, and every `access_denied` event — not just the actions that succeeded. |
