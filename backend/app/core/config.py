@@ -93,7 +93,7 @@ class Settings(BaseSettings):
                     "ENCRYPTION_KEY is still the default dev value — set a real "
                     f"Fernet key before running with APP_ENV={self.app_env}"
                 )
-        if self.app_env == "production" and self.debug:
+        if self.is_production and self.debug:
             raise ValueError("DEBUG must be false when APP_ENV=production")
         return self
 

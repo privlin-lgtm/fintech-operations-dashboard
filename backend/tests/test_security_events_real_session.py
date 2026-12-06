@@ -6,13 +6,16 @@ transaction per test; this file instead commits and deletes its own rows.
 This is the check that would have caught lockout and login_failed /
 access_denied rows being rolled back along with the failed request."""
 
+import random
 from collections.abc import AsyncGenerator
 from uuid import uuid4
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, or_, select
 
+from app.core.config import get_settings
 from app.core.rate_limit import limiter
 from app.core.security import hash_password
 from app.db.session import AsyncSessionLocal, engine
@@ -21,9 +24,18 @@ from app.models.audit_log import AuditLog
 from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
+from tests.helpers import DEFAULT_PASSWORD as PASSWORD
+from tests.helpers import LOCKOUT_THRESHOLD, fail_login
 
-PASSWORD = "correct-horse-battery"
-LOCKOUT_THRESHOLD = 5  # settings.login_lockout_threshold default
+# These tests commit real rows, so only run them against a test database.
+pytestmark = pytest.mark.skipif(
+    not (get_settings().database_url.path or "").rstrip("/").endswith("_test"),
+    reason="commits real rows; DATABASE_URL must name a *_test database",
+)
+
+# Requests come from an address in the benchmarking range (RFC 2544), unique
+# per test run, so cleanup can delete exactly the audit rows this file made.
+CLIENT_IP = f"198.18.{random.randint(0, 255)}.{random.randint(1, 254)}"
 
 
 @pytest_asyncio.fixture
@@ -32,7 +44,7 @@ async def real_client() -> AsyncGenerator[AsyncClient, None]:
     # event loop that opened them, and each test has its own loop.
     await engine.dispose()
     limiter.reset()
-    transport = ASGITransport(app=create_app())
+    transport = ASGITransport(app=create_app(), client=(CLIENT_IP, 50000))
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
     await engine.dispose()
@@ -83,11 +95,7 @@ async def committed_user(real_client) -> AsyncGenerator[User, None]:
 
 async def test_lockout_persists_through_real_session(real_client, committed_user):
     email = committed_user.email
-    for _ in range(LOCKOUT_THRESHOLD):
-        bad = await real_client.post(
-            "/api/v1/auth/login", json={"email": email, "password": "not-the-password"}
-        )
-        assert bad.status_code == 401
+    await fail_login(real_client, email, LOCKOUT_THRESHOLD)
 
     locked = await real_client.post(
         "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
@@ -110,26 +118,22 @@ async def test_lockout_persists_through_real_session(real_client, committed_user
         assert reasons == ["account_locked"] + ["bad_credentials"] * LOCKOUT_THRESHOLD
 
 
-async def _not_authenticated_row_ids() -> set:
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(AuditLog.id).where(
-                AuditLog.action == "access_denied",
-                AuditLog.log_metadata["reason"].astext == "not_authenticated",
-            )
-        )
-        return set(result.scalars().all())
-
-
 async def test_access_denied_persists_through_real_session(real_client):
-    before = await _not_authenticated_row_ids()
+    try:
+        response = await real_client.get("/api/v1/auth/me")
+        assert response.status_code == 401
 
-    response = await real_client.get("/api/v1/auth/me")
-    assert response.status_code == 401
-
-    new_rows = await _not_authenticated_row_ids() - before
-    assert len(new_rows) == 1
-
-    async with AsyncSessionLocal() as session:
-        await session.execute(delete(AuditLog).where(AuditLog.id.in_(new_rows)))
-        await session.commit()
+        async with AsyncSessionLocal() as session:
+            rows = (
+                await session.execute(
+                    select(AuditLog).where(
+                        AuditLog.action == "access_denied",
+                        AuditLog.ip_address == CLIENT_IP,
+                    )
+                )
+            ).scalars().all()
+        assert [row.log_metadata["reason"] for row in rows] == ["not_authenticated"]
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(AuditLog).where(AuditLog.ip_address == CLIENT_IP))
+            await session.commit()

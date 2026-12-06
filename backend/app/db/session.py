@@ -1,7 +1,9 @@
+import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
+import anyio
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -15,23 +17,23 @@ settings = get_settings()
 
 logger = logging.getLogger(__name__)
 
-# Key in AsyncSession.info for writes that must outlive a rolled-back request.
-_KEEP_ON_ROLLBACK = "keep_on_rollback"
+# Key in AsyncSession.info for queued security writes (see add_security_write).
+_SECURITY_WRITES = "security_writes"
 
-KeptWrite = Callable[[AsyncSession], Awaitable[None]]
+SecurityWrite = Callable[[AsyncSession], Awaitable[None]]
 
 
-def keep_on_rollback(session: AsyncSession, write: KeptWrite) -> None:
-    """Register a write that must be persisted even if the request fails.
+def add_security_write(session: AsyncSession, write: SecurityWrite) -> None:
+    """Queue a write that must be saved whether or not the request succeeds.
 
-    A failed login, a lockout and an access_denied all end in an exception,
-    and session_scope rolls the request back on an exception, so writes made
-    the normal way on those paths vanish. Callers make the write as usual (so
-    it commits with the request when nothing goes wrong) and also register it
-    here; if the request rolls back, session_scope runs it again on a clean
-    transaction and commits just that.
+    A failed login, a lockout and an access_denied are recorded on the way to
+    an exception, and session_scope rolls a failed request back, so a write
+    made the normal way on those paths would vanish. A queued write runs once,
+    in its own transaction after the request's commit or rollback. Only
+    sessions opened through session_scope run the queue.
     """
-    session.info.setdefault(_KEEP_ON_ROLLBACK, []).append(write)
+    session.info.setdefault(_SECURITY_WRITES, []).append(write)
+
 
 engine: AsyncEngine = create_async_engine(
     str(settings.database_url),
@@ -59,27 +61,39 @@ async def session_scope(
         try:
             yield session
             await session.commit()
-        except Exception:
-            await session.rollback()
-            await _persist_kept_writes(session)
+        except BaseException:
+            # BaseException so a cancelled request (client hung up) still
+            # rolls back and still saves its security writes; the shield
+            # stops the cancellation from interrupting that cleanup.
+            with anyio.CancelScope(shield=True):
+                await session.rollback()
+                await _save_security_writes(session)
             raise
+        await _save_security_writes(session)
 
 
-async def _persist_kept_writes(session: AsyncSession) -> None:
-    writes: list[KeptWrite] = session.info.pop(_KEEP_ON_ROLLBACK, [])
+async def _save_security_writes(session: AsyncSession) -> None:
+    """Run the queued security writes in their own transaction, after the
+    request's own commit or rollback, so neither can undo the other. Each
+    write gets a savepoint: one failing write is logged and skipped without
+    losing the rest, and nothing here replaces the request's own error."""
+    writes: list[SecurityWrite] = session.info.pop(_SECURITY_WRITES, [])
     if not writes:
         return
     try:
         for write in writes:
-            await write(session)
+            try:
+                async with session.begin_nested():
+                    await write(session)
+            except Exception:
+                logger.exception("Could not save a security write")
         await session.commit()
     except Exception:
-        # Never let a failed security-event write replace the request's own
-        # error; log it loudly instead.
-        await session.rollback()
-        logger.exception("Could not persist security events after a rolled-back request")
+        logger.exception("Could not commit security writes")
+        with contextlib.suppress(Exception):
+            await session.rollback()
 
 
-async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
+async def get_db_session() -> AsyncIterator[AsyncSession]:
     async with session_scope(AsyncSessionLocal) as session:
         yield session

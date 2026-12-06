@@ -2,20 +2,14 @@
 happy-path shape: login lockout, audit-log IP capture, and access_denied
 logging on both unauthenticated and under-privileged requests."""
 
+import pyotp
 from sqlalchemy import select
 
 from app.models.audit_log import AuditLog
+from tests.helpers import LOCKOUT_THRESHOLD
+from tests.helpers import fail_login as _fail_login
 
-WRONG_PASSWORD_ATTEMPTS = 5  # matches settings.login_lockout_threshold default
-
-
-async def _fail_login(client, email: str, attempts: int) -> None:
-    for _ in range(attempts):
-        response = await client.post(
-            "/api/v1/auth/login",
-            json={"email": email, "password": "not-the-password"},
-        )
-        assert response.status_code == 401
+WRONG_PASSWORD_ATTEMPTS = LOCKOUT_THRESHOLD
 
 
 async def test_account_locks_out_after_repeated_failed_logins(client, make_user):
@@ -119,16 +113,6 @@ async def _audit_rows(db_session, action: str) -> list[AuditLog]:
     return list(result.scalars().all())
 
 
-async def test_failed_login_counter_and_lock_are_persisted(client, make_user, db_session):
-    user = await make_user(email="ava@example.com", password="correct-horse-battery")
-
-    await _fail_login(client, "ava@example.com", WRONG_PASSWORD_ATTEMPTS)
-
-    await db_session.refresh(user)
-    assert user.failed_login_attempts == WRONG_PASSWORD_ATTEMPTS
-    assert user.locked_until is not None
-
-
 async def test_bad_password_writes_login_failed_audit_row(client, make_user, db_session):
     user = await make_user(email="ava@example.com", password="correct-horse-battery")
 
@@ -150,11 +134,13 @@ async def test_unknown_email_writes_login_failed_audit_row(client, db_session):
     assert rows[0].log_metadata["email"] == "nobody@example.com"
 
 
-async def test_locked_account_attempt_writes_login_failed_audit_row(
-    client, make_user, db_session
-):
-    await make_user(email="ava@example.com", password="correct-horse-battery")
+async def test_lockout_counter_and_audit_rows_are_persisted(client, make_user, db_session):
+    user = await make_user(email="ava@example.com", password="correct-horse-battery")
     await _fail_login(client, "ava@example.com", WRONG_PASSWORD_ATTEMPTS)
+
+    await db_session.refresh(user)
+    assert user.failed_login_attempts == WRONG_PASSWORD_ATTEMPTS
+    assert user.locked_until is not None
 
     locked = await client.post(
         "/api/v1/auth/login",
@@ -168,8 +154,6 @@ async def test_locked_account_attempt_writes_login_failed_audit_row(
 
 
 async def test_bad_mfa_code_counts_and_is_audited(client, make_user, db_session):
-    import pyotp
-
     secret = pyotp.random_base32()
     user = await make_user(
         email="ava@example.com",
