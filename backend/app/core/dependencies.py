@@ -188,7 +188,7 @@ async def get_current_user(
         # Every rejection here is logged — this is the one place a probing or
         # replay attempt against an invalid/expired/revoked token would
         # otherwise leave zero trace anywhere in the system.
-        await audit_repo.record(
+        await audit_repo.record_security_event(
             actor_id=actor_id,
             action="access_denied",
             resource_type="auth",
@@ -231,7 +231,7 @@ def require_roles(*allowed_roles: str):
         audit_repo: AuditLogRepoDep,
     ) -> User:
         if current_user.role.name not in allowed_roles:
-            await audit_repo.record(
+            await audit_repo.record_security_event(
                 actor_id=current_user.id,
                 action="access_denied",
                 resource_type="auth",

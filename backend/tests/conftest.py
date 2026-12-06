@@ -10,9 +10,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import get_settings
-from app.core.dependencies import get_session
 from app.core.rate_limit import limiter
 from app.core.security import encrypt_mfa_secret, hash_password
+from app.db.session import get_db_session, session_scope
 from app.main import create_app
 from app.models.customer import Customer
 from app.models.role import Role
@@ -55,10 +55,26 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
     app = create_app()
 
-    async def _override_get_session() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
+    # Each request gets its own session on the test's connection, run through
+    # the app's real session_scope: it commits (releases a SAVEPOINT) when the
+    # request succeeds and rolls back when it raises, exactly like production.
+    # Handing the app the test's own db_session instead would hide anything
+    # the app writes on an error path and then rolls back.
+    connection = db_session.bind
 
-    app.dependency_overrides[get_session] = _override_get_session
+    def _request_session() -> AsyncSession:
+        return AsyncSession(
+            bind=connection,
+            expire_on_commit=False,
+            autoflush=False,
+            join_transaction_mode="create_savepoint",
+        )
+
+    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with session_scope(_request_session) as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_get_db_session
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:

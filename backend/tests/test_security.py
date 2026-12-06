@@ -116,3 +116,49 @@ def test_production_env_accepts_real_secret_and_debug_off():
         encryption_key=Fernet.generate_key().decode(),
     )
     assert settings.app_env == "production"
+
+
+# Staging is a real deployment too: it must not boot on the secrets committed
+# in config.py, or anyone reading the repo could mint an admin token for it.
+
+
+def test_staging_env_rejects_default_jwt_secret():
+    from app.core.config import _DEFAULT_JWT_SECRET
+
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            app_env="staging",
+            jwt_secret_key=_DEFAULT_JWT_SECRET,
+            encryption_key=Fernet.generate_key().decode(),
+        )
+
+
+def test_staging_env_rejects_default_encryption_key():
+    from app.core.config import _DEFAULT_ENCRYPTION_KEY
+
+    with pytest.raises(ValidationError, match="ENCRYPTION_KEY"):
+        Settings(
+            app_env="staging",
+            jwt_secret_key="a-real-random-secret-value-not-default",
+            encryption_key=_DEFAULT_ENCRYPTION_KEY,
+        )
+
+
+def test_staging_env_accepts_real_secrets():
+    settings = Settings(
+        app_env="staging",
+        jwt_secret_key="a-real-random-secret-value-not-default",
+        encryption_key=Fernet.generate_key().decode(),
+    )
+    assert settings.app_env == "staging"
+
+
+def test_development_env_still_allows_default_secrets():
+    from app.core.config import _DEFAULT_ENCRYPTION_KEY, _DEFAULT_JWT_SECRET
+
+    settings = Settings(
+        app_env="development",
+        jwt_secret_key=_DEFAULT_JWT_SECRET,
+        encryption_key=_DEFAULT_ENCRYPTION_KEY,
+    )
+    assert settings.is_development

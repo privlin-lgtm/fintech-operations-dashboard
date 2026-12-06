@@ -102,3 +102,103 @@ async def test_insufficient_role_logs_access_denied(client, make_user, db_sessio
     assert entry is not None
     assert entry.log_metadata["reason"] == "insufficient_role"
     assert entry.log_metadata["actual_role"] == "analyst"
+
+
+# ---------------------------------------------------------------------------
+# Security events must survive the request's rollback. A failed login, a
+# lockout and an access_denied all end in an exception, and the request's
+# unit of work rolls back on an exception — these tests pin that the audit
+# rows and the lockout counter are still there afterwards.
+# ---------------------------------------------------------------------------
+
+
+async def _audit_rows(db_session, action: str) -> list[AuditLog]:
+    result = await db_session.execute(
+        select(AuditLog).where(AuditLog.action == action).order_by(AuditLog.created_at)
+    )
+    return list(result.scalars().all())
+
+
+async def test_failed_login_counter_and_lock_are_persisted(client, make_user, db_session):
+    user = await make_user(email="ava@example.com", password="correct-horse-battery")
+
+    await _fail_login(client, "ava@example.com", WRONG_PASSWORD_ATTEMPTS)
+
+    await db_session.refresh(user)
+    assert user.failed_login_attempts == WRONG_PASSWORD_ATTEMPTS
+    assert user.locked_until is not None
+
+
+async def test_bad_password_writes_login_failed_audit_row(client, make_user, db_session):
+    user = await make_user(email="ava@example.com", password="correct-horse-battery")
+
+    await _fail_login(client, "ava@example.com", 1)
+
+    rows = await _audit_rows(db_session, "login_failed")
+    assert len(rows) == 1
+    assert rows[0].actor_id == user.id
+    assert rows[0].log_metadata["reason"] == "bad_credentials"
+    assert rows[0].ip_address is not None
+
+
+async def test_unknown_email_writes_login_failed_audit_row(client, db_session):
+    await _fail_login(client, "nobody@example.com", 1)
+
+    rows = await _audit_rows(db_session, "login_failed")
+    assert len(rows) == 1
+    assert rows[0].actor_id is None
+    assert rows[0].log_metadata["email"] == "nobody@example.com"
+
+
+async def test_locked_account_attempt_writes_login_failed_audit_row(
+    client, make_user, db_session
+):
+    await make_user(email="ava@example.com", password="correct-horse-battery")
+    await _fail_login(client, "ava@example.com", WRONG_PASSWORD_ATTEMPTS)
+
+    locked = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "ava@example.com", "password": "correct-horse-battery"},
+    )
+    assert locked.status_code == 401
+
+    rows = await _audit_rows(db_session, "login_failed")
+    reasons = [row.log_metadata["reason"] for row in rows]
+    assert reasons == ["bad_credentials"] * WRONG_PASSWORD_ATTEMPTS + ["account_locked"]
+
+
+async def test_bad_mfa_code_counts_and_is_audited(client, make_user, db_session):
+    import pyotp
+
+    secret = pyotp.random_base32()
+    user = await make_user(
+        email="ava@example.com",
+        password="correct-horse-battery",
+        mfa_enabled=True,
+        mfa_secret=secret,
+    )
+
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "ava@example.com", "password": "correct-horse-battery", "mfa_code": "000000"},
+    )
+    assert response.status_code == 401
+
+    await db_session.refresh(user)
+    assert user.failed_login_attempts == 1
+    rows = await _audit_rows(db_session, "login_failed")
+    assert [row.log_metadata["reason"] for row in rows] == ["bad_mfa_code"]
+
+
+async def test_failed_request_does_not_commit_its_other_writes(client, make_user, db_session):
+    """The fix keeps security events, not the whole failed request: the
+    failed login's last_login stamp or tokens must not leak through."""
+    from app.models.refresh_token import RefreshToken
+
+    user = await make_user(email="ava@example.com", password="correct-horse-battery")
+    await _fail_login(client, "ava@example.com", 1)
+
+    await db_session.refresh(user)
+    assert user.last_login_at is None
+    tokens = await db_session.execute(select(RefreshToken).where(RefreshToken.user_id == user.id))
+    assert tokens.scalars().first() is None

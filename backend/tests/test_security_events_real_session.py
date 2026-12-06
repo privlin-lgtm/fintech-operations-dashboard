@@ -1,0 +1,135 @@
+"""End-to-end check of security events through the app's real database
+session: no dependency overrides, so get_db_session commits or rolls back for
+real, against committed rows. The rest of the suite runs inside one rolled-back
+transaction per test; this file instead commits and deletes its own rows.
+
+This is the check that would have caught lockout and login_failed /
+access_denied rows being rolled back along with the failed request."""
+
+from collections.abc import AsyncGenerator
+from uuid import uuid4
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, or_, select
+
+from app.core.rate_limit import limiter
+from app.core.security import hash_password
+from app.db.session import AsyncSessionLocal, engine
+from app.main import create_app
+from app.models.audit_log import AuditLog
+from app.models.refresh_token import RefreshToken
+from app.models.role import Role
+from app.models.user import User
+
+PASSWORD = "correct-horse-battery"
+LOCKOUT_THRESHOLD = 5  # settings.login_lockout_threshold default
+
+
+@pytest_asyncio.fixture
+async def real_client() -> AsyncGenerator[AsyncClient, None]:
+    # The app's engine is module-level; its pooled connections belong to the
+    # event loop that opened them, and each test has its own loop.
+    await engine.dispose()
+    limiter.reset()
+    transport = ASGITransport(app=create_app())
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def committed_user(real_client) -> AsyncGenerator[User, None]:
+    email = f"lockout-{uuid4().hex[:12]}@example.com"
+    async with AsyncSessionLocal() as session:
+        role = (
+            await session.execute(
+                select(Role).where(Role.name == "analyst", Role.deleted_at.is_(None))
+            )
+        ).scalar_one_or_none()
+        created_role = role is None
+        if created_role:
+            role = Role(name="analyst", permissions={})
+            session.add(role)
+            await session.flush()
+        user = User(
+            role_id=role.id,
+            email=email,
+            full_name="Lockout Test",
+            hashed_password=hash_password(PASSWORD),
+        )
+        session.add(user)
+        await session.commit()
+        role_id, user_id = role.id, user.id
+
+    yield user
+
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            delete(AuditLog).where(
+                or_(
+                    AuditLog.actor_id == user_id,
+                    AuditLog.resource_id == user_id,
+                    AuditLog.log_metadata["email"].astext == email,
+                )
+            )
+        )
+        await session.execute(delete(RefreshToken).where(RefreshToken.user_id == user_id))
+        await session.execute(delete(User).where(User.id == user_id))
+        if created_role:
+            await session.execute(delete(Role).where(Role.id == role_id))
+        await session.commit()
+
+
+async def test_lockout_persists_through_real_session(real_client, committed_user):
+    email = committed_user.email
+    for _ in range(LOCKOUT_THRESHOLD):
+        bad = await real_client.post(
+            "/api/v1/auth/login", json={"email": email, "password": "not-the-password"}
+        )
+        assert bad.status_code == 401
+
+    locked = await real_client.post(
+        "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
+    )
+    assert locked.status_code == 401
+    assert "Too many failed attempts" in locked.json()["detail"]
+
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, committed_user.id)
+        assert user.failed_login_attempts == LOCKOUT_THRESHOLD
+        assert user.locked_until is not None
+        rows = (
+            await session.execute(
+                select(AuditLog).where(
+                    AuditLog.action == "login_failed", AuditLog.actor_id == committed_user.id
+                )
+            )
+        ).scalars().all()
+        reasons = sorted(row.log_metadata["reason"] for row in rows)
+        assert reasons == ["account_locked"] + ["bad_credentials"] * LOCKOUT_THRESHOLD
+
+
+async def _not_authenticated_row_ids() -> set:
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(AuditLog.id).where(
+                AuditLog.action == "access_denied",
+                AuditLog.log_metadata["reason"].astext == "not_authenticated",
+            )
+        )
+        return set(result.scalars().all())
+
+
+async def test_access_denied_persists_through_real_session(real_client):
+    before = await _not_authenticated_row_ids()
+
+    response = await real_client.get("/api/v1/auth/me")
+    assert response.status_code == 401
+
+    new_rows = await _not_authenticated_row_ids() - before
+    assert len(new_rows) == 1
+
+    async with AsyncSessionLocal() as session:
+        await session.execute(delete(AuditLog).where(AuditLog.id.in_(new_rows)))
+        await session.commit()

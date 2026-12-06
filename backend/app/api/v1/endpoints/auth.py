@@ -19,9 +19,10 @@ def _set_refresh_cookie(response: Response, token: str, expires_at: datetime) ->
         value=token,
         expires=expires_at,
         httponly=True,
-        # Sent over plain HTTP in dev/test (there's no TLS to require); a real
-        # deployment behind HTTPS gets the Secure flag automatically.
-        secure=settings.is_production,
+        # Sent over plain HTTP in local development (there's no TLS to
+        # require); every deployed environment, staging included, is served
+        # over HTTPS and gets the Secure flag.
+        secure=not settings.is_development,
         samesite="lax",
         path=settings.refresh_cookie_path,
     )

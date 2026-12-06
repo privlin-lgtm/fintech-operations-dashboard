@@ -79,20 +79,22 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def guard_production_config(self) -> "Settings":
-        if self.app_env == "production":
+    def guard_deployed_config(self) -> "Settings":
+        # The default secrets are committed in this file, so any environment
+        # other than local development (staging included) must bring its own.
+        if not self.is_development:
             if self.jwt_secret_key == _DEFAULT_JWT_SECRET:
                 raise ValueError(
                     "JWT_SECRET_KEY is still the default dev value — set a real "
-                    "secret before running with APP_ENV=production"
+                    f"secret before running with APP_ENV={self.app_env}"
                 )
             if self.encryption_key == _DEFAULT_ENCRYPTION_KEY:
                 raise ValueError(
                     "ENCRYPTION_KEY is still the default dev value — set a real "
-                    "Fernet key before running with APP_ENV=production"
+                    f"Fernet key before running with APP_ENV={self.app_env}"
                 )
-            if self.debug:
-                raise ValueError("DEBUG must be false when APP_ENV=production")
+        if self.app_env == "production" and self.debug:
+            raise ValueError("DEBUG must be false when APP_ENV=production")
         return self
 
     @property

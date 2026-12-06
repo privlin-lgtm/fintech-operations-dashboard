@@ -156,3 +156,33 @@ async def test_unauthenticated_request_is_rejected(client):
     response = await client.get("/api/v1/auth/me")
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+async def _refresh_cookie_header(client, make_user) -> str:
+    await make_user(email="cookie@example.com", password="correct-horse-battery")
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "cookie@example.com", "password": "correct-horse-battery"},
+    )
+    assert response.status_code == 200
+    return next(
+        value
+        for value in response.headers.get_list("set-cookie")
+        if value.startswith("refresh_token=")
+    )
+
+
+async def test_refresh_cookie_is_secure_on_staging(client, make_user, monkeypatch):
+    from app.api.v1.endpoints import auth as auth_endpoints
+
+    monkeypatch.setattr(auth_endpoints.settings, "app_env", "staging")
+    cookie = await _refresh_cookie_header(client, make_user)
+    assert "secure" in cookie.lower()
+
+
+async def test_refresh_cookie_is_not_secure_in_development(client, make_user, monkeypatch):
+    from app.api.v1.endpoints import auth as auth_endpoints
+
+    monkeypatch.setattr(auth_endpoints.settings, "app_env", "development")
+    cookie = await _refresh_cookie_header(client, make_user)
+    assert "secure" not in cookie.lower()
