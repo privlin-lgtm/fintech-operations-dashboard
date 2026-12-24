@@ -1,11 +1,7 @@
 import { Link, useParams } from 'react-router-dom'
 
-import {
-  Badge,
-  customerStatusTone,
-  kycStatusTone,
-  riskTierTone,
-} from '@/components/ui/Badge'
+import { Badge } from '@/components/ui/Badge'
+import { customerStatusTone, kycStatusTone, riskTierTone } from '@/components/ui/badgeTones'
 import { Card } from '@/components/ui/Card'
 import { Spinner } from '@/components/ui/Spinner'
 import {

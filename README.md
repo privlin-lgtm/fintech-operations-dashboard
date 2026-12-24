@@ -68,10 +68,8 @@ before changing either half:
   that only helps once the cookie itself can legally travel between the two
   origins.
 - **`backend/.env`'s `CORS_ORIGINS`** must list every origin the frontend is
-  actually served from (it defaults to `localhost:3000`, which doesn't match
-  the frontend's actual dev port, `5173` — the dev proxy masks this locally
-  since the browser never makes a cross-origin request to trigger a CORS
-  check, but a non-proxied deployment needs the real origin listed).
+  actually served from. The default, `http://localhost:5173`, covers only the
+  local dev server; a non-proxied deployment needs its real origin listed.
 
 If you're changing the auth flow on either side, `frontend/src/lib/api.ts`
 and `backend/app/api/v1/endpoints/auth.py` are the two files that have to

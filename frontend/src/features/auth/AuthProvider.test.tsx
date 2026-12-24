@@ -3,7 +3,8 @@ import { render, screen, waitFor } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { AuthProvider, useAuth } from '@/features/auth/AuthProvider'
+import { AuthProvider } from '@/features/auth/AuthProvider'
+import { useAuth } from '@/features/auth/useAuth'
 import { apiRequest, setAccessToken, setSessionExpiredHandler } from '@/lib/api'
 
 // These tests exercise AuthProvider together with the REAL lib/api.ts and

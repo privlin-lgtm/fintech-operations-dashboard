@@ -1,5 +1,5 @@
 import { Button } from '@/components/ui/Button'
-import { useAuth } from '@/features/auth/AuthProvider'
+import { useAuth } from '@/features/auth/useAuth'
 import { formatRoleName } from '@/lib/format'
 
 export function Navbar() {

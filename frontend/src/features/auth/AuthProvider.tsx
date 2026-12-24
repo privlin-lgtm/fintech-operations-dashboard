@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useState,
@@ -14,25 +12,15 @@ import {
   login as loginRequest,
   logout as logoutRequest,
 } from '@/features/auth/authApi'
+import { AuthContext, type AuthContextValue } from '@/features/auth/useAuth'
 import { ensureFreshToken, setAccessToken, setSessionExpiredHandler } from '@/lib/api'
 import { authKeys } from '@/lib/queryKeys'
 import type { LoginCredentials } from '@/types/auth'
-import type { User } from '@/types/user'
 
 // 'bootstrapping': we don't yet know if the httpOnly refresh cookie from a
 // previous session is still good — nothing else can render until this
 // resolves. 'authenticated'/'unauthenticated' are the settled states.
 type SessionStatus = 'bootstrapping' | 'authenticated' | 'unauthenticated'
-
-type AuthContextValue = {
-  user: User | undefined
-  isAuthenticated: boolean
-  isLoading: boolean
-  login: (credentials: LoginCredentials) => Promise<void>
-  logout: () => Promise<void>
-}
-
-const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
@@ -136,12 +124,4 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
-}
-
-export function useAuth(): AuthContextValue {
-  const context = useContext(AuthContext)
-  if (!context) {
-    throw new Error('useAuth must be used within AuthProvider')
-  }
-  return context
 }

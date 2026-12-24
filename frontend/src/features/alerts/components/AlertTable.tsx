@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 
-import { Badge, riskTierTone } from '@/components/ui/Badge'
+import { Badge } from '@/components/ui/Badge'
+import { riskTierTone } from '@/components/ui/badgeTones'
 import { Spinner } from '@/components/ui/Spinner'
 import {
   Table,
