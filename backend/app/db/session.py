@@ -26,7 +26,7 @@ SecurityWrite = Callable[[AsyncSession], Awaitable[None]]
 def add_security_write(session: AsyncSession, write: SecurityWrite) -> None:
     """Queue a write that must be saved whether or not the request succeeds.
 
-    A failed login, a lockout and an access_denied are recorded on the way to
+    A login_failed and an access_denied audit row are recorded on the way to
     an exception, and session_scope rolls a failed request back, so a write
     made the normal way on those paths would vanish. A queued write runs once,
     in its own transaction after the request's commit or rollback. Only

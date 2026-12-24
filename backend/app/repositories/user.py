@@ -1,12 +1,11 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import anyio
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
-from app.db.session import add_security_write
 from app.models.role import Role
 from app.models.user import User
 from app.repositories.base import BaseRepository
@@ -17,11 +16,19 @@ settings = get_settings()
 class UserRepository(BaseRepository[User]):
     model = User
 
-    async def get_by_email(self, email: str) -> User | None:
+    async def get_for_login(self, email: str) -> User | None:
+        """Loads the user and locks the row until this transaction ends, so
+        login attempts on one account are checked one at a time. Without the
+        lock, parallel guesses all read the counter before any of them has
+        raised it, and every one gets its password checked.
+
+        key_share: other transactions can still insert rows that reference
+        the user (audit entries, refresh tokens) while the lock is held."""
         stmt = (
             select(User)
             .options(selectinload(User.role))
             .where(User.email == email, User.deleted_at.is_(None))
+            .with_for_update(of=User, key_share=True)
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -70,29 +77,28 @@ class UserRepository(BaseRepository[User]):
         await self.session.refresh(user)
         return user
 
-    def record_failed_login(self, user_id: UUID) -> None:
+    async def record_failed_login(self, user: User) -> None:
         """Exponential backoff once the threshold is crossed: base * 2^(n -
         threshold), capped — a few failures behave normally, sustained
         guessing gets slower with every additional attempt instead of a flat
         lockout window an attacker can just wait out.
 
-        Queued as a security write: the login request that calls this always
-        fails and is rolled back, and the counter has to survive that."""
-
-        async def _save(session: AsyncSession) -> None:
-            user = await session.get(User, user_id, with_for_update=True)
-            if user is None:
-                return
-            user.failed_login_attempts += 1
-            if user.failed_login_attempts >= settings.login_lockout_threshold:
-                overage = user.failed_login_attempts - settings.login_lockout_threshold
-                delay = min(
-                    settings.login_lockout_base_seconds * (2**overage),
-                    settings.login_lockout_max_seconds,
-                )
-                user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
-
-        add_security_write(self.session, _save)
+        Takes the user locked by get_for_login, and commits here instead of
+        at the end of the request. The caller is about to raise, which rolls
+        the request back; and the count must be saved before the lock is
+        released, or the next waiting attempt would read the old one. (A
+        queued security write runs after the rollback, which is too late.)"""
+        user.failed_login_attempts += 1
+        if user.failed_login_attempts >= settings.login_lockout_threshold:
+            overage = user.failed_login_attempts - settings.login_lockout_threshold
+            delay = min(
+                settings.login_lockout_base_seconds * (2**overage),
+                settings.login_lockout_max_seconds,
+            )
+            user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
+        # Shielded so a client that hangs up can't avoid being counted.
+        with anyio.CancelScope(shield=True):
+            await self.session.commit()
 
     async def reset_failed_login(self, user: User) -> None:
         if user.failed_login_attempts or user.locked_until:

@@ -35,7 +35,7 @@ class AuthService:
         self.audit_repo = audit_repo
 
     async def authenticate(self, credentials: LoginRequest) -> User:
-        user = await self.user_repo.get_by_email(credentials.email)
+        user = await self.user_repo.get_for_login(credentials.email)
 
         if user is not None and user.locked_until and user.locked_until > datetime.now(UTC):
             self.audit_repo.record_security_event(
@@ -51,7 +51,7 @@ class AuthService:
 
         if user is None or not verify_password(credentials.password, user.hashed_password):
             if user is not None:
-                self.user_repo.record_failed_login(user.id)
+                await self.user_repo.record_failed_login(user)
             self.audit_repo.record_security_event(
                 actor_id=user.id if user else None,
                 action="login_failed",
@@ -69,7 +69,7 @@ class AuthService:
                 raise AuthenticationError("MFA code required")
             plain_secret = decrypt_mfa_secret(user.mfa_secret) if user.mfa_secret else ""
             if not verify_mfa_code(plain_secret, credentials.mfa_code):
-                self.user_repo.record_failed_login(user.id)
+                await self.user_repo.record_failed_login(user)
                 self.audit_repo.record_security_event(
                     actor_id=user.id,
                     action="login_failed",
