@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+import anyio.to_thread
+
 from app.core.exceptions import AuthenticationError, ConflictError
 from app.core.security import (
     create_access_token,
@@ -49,11 +51,17 @@ class AuthService:
             metadata={"email": email, "reason": reason},
         )
 
+    async def _check_password(self, password: str, user: User | None) -> bool:
+        """In a worker thread: hashing is slow on purpose, and on the event
+        loop it would stall every other request."""
+        return await anyio.to_thread.run_sync(
+            verify_password, password, user.hashed_password if user else None
+        )
+
     async def authenticate(self, credentials: LoginRequest) -> User:
         """Until the password has been verified, every rejection reads the
         same and costs one password check, so that a caller can't find out
-        which emails are registered. (Except when the row lock times out,
-        where the wait itself is the giveaway.) Audit entries carry the real reason, and
+        which emails are registered. Audit entries carry the real reason, and
         are queued before a failure is counted so they are kept even if saving
         the count fails."""
         email = credentials.email
@@ -65,16 +73,15 @@ class AuthService:
 
         if user is not None and user.locked_until and user.locked_until > datetime.now(UTC):
             self._record_rejected_login(user, email, "account_locked")
-            await self.user_repo.release_login_lock()
-            verify_password(credentials.password, user.hashed_password)
+            await self._check_password(credentials.password, user)
             raise AuthenticationError(_LOGIN_REJECTED)
 
-        if not verify_password(credentials.password, user.hashed_password if user else None):
+        if not await self._check_password(credentials.password, user):
             self._record_rejected_login(user, email, "bad_credentials")
             if user is not None:
                 await self.user_repo.record_failed_login(user)
             raise AuthenticationError(_LOGIN_REJECTED)
-        assert user is not None  # verify_password is False without an account
+        assert user is not None  # the check fails without an account
 
         if not user.is_active:
             self._record_rejected_login(user, email, "account_deactivated")

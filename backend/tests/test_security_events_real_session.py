@@ -8,6 +8,8 @@ access_denied rows being rolled back along with the failed request."""
 
 import asyncio
 import random
+import threading
+import time
 from collections.abc import AsyncGenerator
 from uuid import uuid4
 
@@ -161,6 +163,34 @@ async def test_login_gives_up_when_the_account_row_stays_locked(
     # Same answer as any other rejection: only a real account can be busy.
     assert response.status_code == 401
     assert "Invalid email or password" in response.json()["detail"]
+
+
+async def test_parallel_logins_queue_for_unknown_emails_too(real_client, monkeypatch):
+    """If only real accounts made parallel logins wait their turn, the total
+    time would reveal which emails are registered."""
+    in_progress = most_at_once = 0
+    counter = threading.Lock()
+
+    def slow_verify(plain, hashed):
+        nonlocal in_progress, most_at_once
+        with counter:
+            in_progress += 1
+            most_at_once = max(most_at_once, in_progress)
+        time.sleep(0.05)
+        with counter:
+            in_progress -= 1
+        return False
+
+    monkeypatch.setattr("app.services.auth.verify_password", slow_verify)
+    try:
+        await asyncio.gather(
+            *(fail_login(real_client, email, 1) for email in ["Nobody@example.com", "nobody@example.com"] * 2)
+        )
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(AuditLog).where(AuditLog.ip_address == CLIENT_IP))
+            await session.commit()
+    assert most_at_once == 1
 
 
 async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(

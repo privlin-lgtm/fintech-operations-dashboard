@@ -209,6 +209,34 @@ describe('AuthProvider', () => {
     expect(screen.getByTestId('logout-failed').textContent).toBe('false')
   })
 
+  it('keeps the session when a refresh fails for a reason other than an expired session', async () => {
+    let refreshAttempts = 0
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/auth/refresh')) {
+        refreshAttempts += 1
+        return Promise.resolve(
+          refreshAttempts === 1
+            ? jsonResponse({ access_token: 'fresh-token', token_type: 'bearer' })
+            : jsonResponse({}, { status: 503 }),
+        )
+      }
+      if (url.includes('/auth/me')) {
+        return Promise.resolve(jsonResponse(ME_RESPONSE))
+      }
+      if (url.includes('/auth/logout')) {
+        return Promise.resolve(jsonResponse({}, { status: 401 }))
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    renderAuth()
+    await waitForStatus('authenticated')
+
+    screen.getByRole('button', { name: 'logout' }).click()
+    await waitFor(() => expect(screen.getByTestId('logout-failed').textContent).toBe('true'))
+    await waitForStatus('authenticated')
+  })
+
   it('recovers from a session expiring mid-app: any apiRequest 401 flips the whole app to unauthenticated', async () => {
     let refreshAttempts = 0
     fetchMock.mockImplementation((url: string) => {

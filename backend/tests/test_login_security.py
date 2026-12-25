@@ -2,6 +2,7 @@
 happy-path shape: login lockout, audit-log IP capture, and access_denied
 logging on both unauthenticated and under-privileged requests."""
 
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pyotp
@@ -235,20 +236,21 @@ async def test_responses_do_not_reveal_whether_an_email_is_registered(client, ma
 async def test_every_rejected_login_costs_one_password_check(client, make_user, monkeypatch):
     """Skipping the slow hash for an unknown or locked account would reveal by
     response time which emails are registered."""
-    checks = 0
+    check_threads = []
 
-    def counting_verify(plain, hashed):
-        nonlocal checks
-        checks += 1
+    def recording_verify(plain, hashed):
+        check_threads.append(threading.get_ident())
         return verify_password(plain, hashed)
 
-    monkeypatch.setattr("app.services.auth.verify_password", counting_verify)
+    monkeypatch.setattr("app.services.auth.verify_password", recording_verify)
     await make_user(email="ava@example.com")
 
     await _fail_login(client, "nobody@example.com", 1)
-    assert checks == 1
+    assert len(check_threads) == 1
     await _fail_login(client, "ava@example.com", LOCKOUT_THRESHOLD + 1)
-    assert checks == 1 + LOCKOUT_THRESHOLD + 1
+    assert len(check_threads) == 1 + LOCKOUT_THRESHOLD + 1
+    # And it runs off the event loop, which it would block for every request.
+    assert threading.get_ident() not in check_threads
 
 
 async def test_missing_mfa_code_is_audited(client, make_user, db_session):

@@ -61,7 +61,10 @@ async function refreshAccessToken(): Promise<void> {
   })
 
   if (!response.ok) {
-    throw new ApiError('Session expired', response.status)
+    throw new ApiError(
+      response.status === 401 ? 'Session expired' : 'Could not refresh the session',
+      response.status,
+    )
   }
 
   const tokens = (await response.json()) as TokenResponse
@@ -126,7 +129,13 @@ async function authFetch(path: string, options: RequestOptions, attempt = 0): Pr
   if (attempt === 0) {
     try {
       await ensureFreshToken()
-    } catch {
+    } catch (error) {
+      // Only a 401 means the session is over. After a timeout, a network
+      // error or a 5xx the refresh cookie may still work, so the user stays
+      // signed in and the caller reports the failure.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        throw error
+      }
       setAccessToken(null)
       sessionExpiredHandler?.()
       return response
