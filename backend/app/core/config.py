@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     refresh_cookie_path: str = "/api/v1/auth"
 
     # CORS
-    cors_origins: list[str] = ["http://localhost:3000"]
+    cors_origins: list[str] = ["http://localhost:5173"]
 
     # Security
     bcrypt_rounds: int = 12

@@ -35,7 +35,7 @@ class AuthService:
         self.audit_repo = audit_repo
 
     async def authenticate(self, credentials: LoginRequest) -> User:
-        user = await self.user_repo.get_by_email(credentials.email)
+        user = await self.user_repo.get_for_login(credentials.email)
 
         if user is not None and user.locked_until and user.locked_until > datetime.now(UTC):
             self.audit_repo.record_security_event(
@@ -50,8 +50,8 @@ class AuthService:
             )
 
         if user is None or not verify_password(credentials.password, user.hashed_password):
-            if user is not None:
-                self.user_repo.record_failed_login(user.id)
+            # Audited before the count is saved, so the entry is kept even if
+            # saving the count fails. Same order for a wrong MFA code below.
             self.audit_repo.record_security_event(
                 actor_id=user.id if user else None,
                 action="login_failed",
@@ -59,6 +59,8 @@ class AuthService:
                 resource_id=user.id if user else _UNKNOWN_RESOURCE,
                 metadata={"email": credentials.email, "reason": "bad_credentials"},
             )
+            if user is not None:
+                await self.user_repo.record_failed_login(user)
             raise AuthenticationError("Invalid email or password")
 
         if not user.is_active:
@@ -69,7 +71,6 @@ class AuthService:
                 raise AuthenticationError("MFA code required")
             plain_secret = decrypt_mfa_secret(user.mfa_secret) if user.mfa_secret else ""
             if not verify_mfa_code(plain_secret, credentials.mfa_code):
-                self.user_repo.record_failed_login(user.id)
                 self.audit_repo.record_security_event(
                     actor_id=user.id,
                     action="login_failed",
@@ -77,6 +78,7 @@ class AuthService:
                     resource_id=user.id,
                     metadata={"reason": "bad_mfa_code"},
                 )
+                await self.user_repo.record_failed_login(user)
                 raise AuthenticationError("Invalid MFA code")
 
         await self.user_repo.reset_failed_login(user)

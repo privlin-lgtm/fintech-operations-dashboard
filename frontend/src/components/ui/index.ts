@@ -1,4 +1,5 @@
-export { Badge, customerStatusTone, kycStatusTone, riskTierTone } from './Badge'
+export { Badge } from './Badge'
+export { customerStatusTone, kycStatusTone, riskTierTone } from './badgeTones'
 export { Button } from './Button'
 export { Card } from './Card'
 export { Input } from './Input'
