@@ -52,7 +52,8 @@ class AuthService:
     async def authenticate(self, credentials: LoginRequest) -> User:
         """Until the password has been verified, every rejection reads the
         same and costs one password check, so that a caller can't find out
-        which emails are registered. Audit entries carry the real reason, and
+        which emails are registered. (Except when the row lock times out,
+        where the wait itself is the giveaway.) Audit entries carry the real reason, and
         are queued before a failure is counted so they are kept even if saving
         the count fails."""
         email = credentials.email
@@ -85,15 +86,13 @@ class AuthService:
                 # MFA sign-in from the login page.
                 self._record_rejected_login(user, email, "mfa_code_missing")
                 raise AuthenticationError("MFA code required")
-            step = (
-                verify_mfa_code(
+            step = None
+            if user.mfa_secret:
+                step = verify_mfa_code(
                     decrypt_mfa_secret(user.mfa_secret),
                     credentials.mfa_code,
                     last_used_step=user.mfa_last_used_step,
                 )
-                if user.mfa_secret
-                else None
-            )
             if step is None:
                 self._record_rejected_login(user, email, "bad_mfa_code")
                 await self.user_repo.record_failed_login(user)

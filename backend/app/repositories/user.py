@@ -46,7 +46,7 @@ class UserRepository(BaseRepository[User]):
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
                 raise ConflictError(
-                    "Another sign-in to this account is in progress — try again in a moment"
+                    "Timed out waiting for the login row lock"
                 ) from exc
             raise
         return result.scalar_one_or_none()
@@ -117,7 +117,7 @@ class UserRepository(BaseRepository[User]):
     async def release_login_lock(self) -> None:
         """Ends the transaction get_for_login started, for a login that has
         nothing to save and still has slow work to do."""
-        await self.session.commit()
+        await commit_before_error(self.session)
 
     async def reset_failed_login(self, user: User) -> None:
         if user.failed_login_attempts or user.locked_until:

@@ -9,7 +9,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from passlib.exc import PasswordSizeError, PasswordValueError
-from pyotp.utils import strings_equal
+from pyotp.exceptions import OTPVerificationError
 
 from app.core.config import get_settings
 
@@ -147,14 +147,13 @@ def verify_mfa_code(secret: str, code: str, *, last_used_step: int | None = None
     previous and next steps are accepted too, to allow for clock drift. Steps
     up to last_used_step are refused: store the returned step and pass it back
     next time, so that a code can't be used twice."""
-    totp = pyotp.TOTP(secret)
-    current = totp.timecode(datetime.now(UTC))
-    for step in (current - 1, current, current + 1):
-        if last_used_step is not None and step <= last_used_step:
-            continue
-        if strings_equal(code, totp.generate_otp(step)):
-            return step
-    return None
+    try:
+        step = pyotp.TOTP(secret).verify_and_get_timecode(code, valid_window=1)
+    except OTPVerificationError:
+        return None
+    if last_used_step is not None and step <= last_used_step:
+        return None
+    return step
 
 
 def generate_opaque_token() -> str:

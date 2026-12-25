@@ -37,6 +37,8 @@ export function getAccessToken(): string | null {
   return accessToken
 }
 
+const REFRESH_TIMEOUT_MS = 30_000
+
 let refreshPromise: Promise<void> | null = null
 let sessionExpiredHandler: (() => void) | null = null
 
@@ -54,6 +56,8 @@ async function refreshAccessToken(): Promise<void> {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json' },
+    // Other tabs wait for this one (see oneTabAtATime), so it must not hang.
+    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
   })
 
   if (!response.ok) {
