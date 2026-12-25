@@ -22,4 +22,16 @@ describe('Navbar', () => {
     expect(screen.getByText('Team lead')).toBeInTheDocument()
     expect(screen.queryByText('team_lead')).not.toBeInTheDocument()
   })
+
+  it('says so when sign-out did not complete', () => {
+    mockUseAuth.mockReturnValue({
+      user: undefined,
+      logout: vi.fn(),
+      logoutFailed: true,
+    } as unknown as ReturnType<typeof useAuth>)
+
+    render(<Navbar />)
+
+    expect(screen.getByRole('alert')).toHaveTextContent('still signed in')
+  })
 })
