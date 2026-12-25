@@ -2,11 +2,16 @@
 happy-path shape: login lockout, audit-log IP capture, and access_denied
 logging on both unauthenticated and under-privileged requests."""
 
+from datetime import UTC, datetime, timedelta
+
 import pyotp
+import pytest
 from sqlalchemy import select
 
+from app.core.rate_limit import limiter
+from app.core.security import verify_password
 from app.models.audit_log import AuditLog
-from tests.helpers import LOCKOUT_THRESHOLD
+from tests.helpers import DEFAULT_PASSWORD, LOCKOUT_THRESHOLD
 from tests.helpers import fail_login as _fail_login
 
 WRONG_PASSWORD_ATTEMPTS = LOCKOUT_THRESHOLD
@@ -24,7 +29,7 @@ async def test_account_locks_out_after_repeated_failed_logins(client, make_user)
         json={"email": "ava@example.com", "password": "correct-horse-battery"},
     )
     assert locked_attempt.status_code == 401
-    assert "Too many failed attempts" in locked_attempt.json()["detail"]
+    assert "sign-in is paused" in locked_attempt.json()["detail"]
 
 
 async def test_successful_login_resets_failed_attempt_counter(client, make_user, db_session):
@@ -186,3 +191,110 @@ async def test_failed_request_does_not_commit_its_other_writes(client, make_user
     assert user.last_login_at is None
     tokens = await db_session.execute(select(RefreshToken).where(RefreshToken.user_id == user.id))
     assert tokens.scalars().first() is None
+
+
+# ---------------------------------------------------------------------------
+# Login must not reveal which emails are registered, and every rejection after
+# a correct password must leave a trace.
+# ---------------------------------------------------------------------------
+
+
+async def _login(client, email: str, password: str = DEFAULT_PASSWORD, **extra):
+    return await client.post(
+        "/api/v1/auth/login", json={"email": email, "password": password, **extra}
+    )
+
+
+@pytest.mark.parametrize("password", ["null-byte\x00", "x" * 5000])
+async def test_password_the_hasher_refuses_is_an_ordinary_failure(
+    client, make_user, db_session, password
+):
+    user = await make_user(email="ava@example.com")
+
+    known = await _login(client, "ava@example.com", password)
+    unknown = await _login(client, "nobody@example.com", password)
+
+    assert known.status_code == unknown.status_code == 401
+    assert known.json()["detail"] == unknown.json()["detail"]
+    await db_session.refresh(user)
+    assert user.failed_login_attempts == 1
+
+
+async def test_responses_do_not_reveal_whether_an_email_is_registered(client, make_user):
+    await make_user(email="ava@example.com")
+
+    known, unknown = [], []
+    for seen, email in ((known, "ava@example.com"), (unknown, "nobody@example.com")):
+        limiter.reset()
+        for _ in range(LOCKOUT_THRESHOLD + 1):  # the last one hits the lock
+            response = await _login(client, email, "not-the-password")
+            seen.append((response.status_code, response.json()["detail"]))
+    assert known == unknown
+
+
+async def test_every_rejected_login_costs_one_password_check(client, make_user, monkeypatch):
+    """Skipping the slow hash for an unknown or locked account would reveal by
+    response time which emails are registered."""
+    checks = 0
+
+    def counting_verify(plain, hashed):
+        nonlocal checks
+        checks += 1
+        return verify_password(plain, hashed)
+
+    monkeypatch.setattr("app.services.auth.verify_password", counting_verify)
+    await make_user(email="ava@example.com")
+
+    await _fail_login(client, "nobody@example.com", 1)
+    assert checks == 1
+    await _fail_login(client, "ava@example.com", LOCKOUT_THRESHOLD + 1)
+    assert checks == 1 + LOCKOUT_THRESHOLD + 1
+
+
+async def test_missing_mfa_code_is_audited(client, make_user, db_session):
+    user = await make_user(
+        email="ava@example.com", mfa_enabled=True, mfa_secret=pyotp.random_base32()
+    )
+    assert (await _login(client, "ava@example.com")).status_code == 401
+
+    rows = await _audit_rows(db_session, "login_failed")
+    assert [(r.actor_id, r.log_metadata["reason"]) for r in rows] == [
+        (user.id, "mfa_code_missing")
+    ]
+    # The normal first step of an MFA sign-in, so it must not lock anyone out.
+    await db_session.refresh(user)
+    assert user.failed_login_attempts == 0
+
+
+async def test_deactivated_account_login_is_audited(client, make_user, db_session):
+    user = await make_user(email="ava@example.com")
+    user.status = "deactivated"
+    await db_session.flush()
+    assert (await _login(client, "ava@example.com")).status_code == 401
+
+    rows = await _audit_rows(db_session, "login_failed")
+    assert [(r.actor_id, r.log_metadata["reason"]) for r in rows] == [
+        (user.id, "account_deactivated")
+    ]
+
+
+async def test_mfa_code_works_only_once(client, make_user, db_session):
+    secret = pyotp.random_base32()
+    user = await make_user(email="ava@example.com", mfa_enabled=True, mfa_secret=secret)
+    totp = pyotp.TOTP(secret)
+    now = datetime.now(UTC)
+    code = totp.at(now)
+
+    assert (await _login(client, "ava@example.com", mfa_code=code)).status_code == 200
+    assert (await _login(client, "ava@example.com", mfa_code=code)).status_code == 401
+    # Nor does an older code that is still inside the accepted window.
+    older = totp.at(now - timedelta(seconds=totp.interval))
+    assert (await _login(client, "ava@example.com", mfa_code=older)).status_code == 401
+    # The next code does.
+    assert (
+        await _login(client, "ava@example.com", mfa_code=totp.at(now + timedelta(seconds=totp.interval)))
+    ).status_code == 200
+
+    rows = await _audit_rows(db_session, "login_failed")
+    assert [r.log_metadata["reason"] for r in rows] == ["bad_mfa_code"] * 2
+    assert user.id == rows[0].actor_id

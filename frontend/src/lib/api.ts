@@ -65,6 +65,15 @@ async function refreshAccessToken(): Promise<void> {
 }
 
 /**
+ * Tabs share the refresh cookie, and the server accepts each token once. Taking
+ * turns means a second tab sends the cookie the first one just received,
+ * instead of the same one again. Browsers without Web Locks skip the queue.
+ */
+function oneTabAtATime(task: () => Promise<void>): Promise<void> {
+  return navigator.locks ? navigator.locks.request('auth-refresh', task) : task()
+}
+
+/**
  * Every caller that needs a fresh access token — a 401 retry, or
  * AuthProvider's bootstrap-on-mount — awaits this SAME promise instead of
  * calling /auth/refresh itself. The backend's refresh token is single-use
@@ -73,7 +82,7 @@ async function refreshAccessToken(): Promise<void> {
  * StrictMode double-invoking an effect that calls this on mount).
  */
 export function ensureFreshToken(): Promise<void> {
-  refreshPromise ??= refreshAccessToken().finally(() => {
+  refreshPromise ??= oneTabAtATime(refreshAccessToken).finally(() => {
     refreshPromise = null
   })
   return refreshPromise

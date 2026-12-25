@@ -94,6 +94,13 @@ async def committed_user(real_client) -> AsyncGenerator[User, None]:
         await session.commit()
 
 
+async def _login_failed_reasons(session, user_id) -> list[str]:
+    rows = await session.execute(
+        select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.actor_id == user_id)
+    )
+    return sorted(row.log_metadata["reason"] for row in rows.scalars())
+
+
 async def test_lockout_persists_through_real_session(real_client, committed_user):
     email = committed_user.email
     await fail_login(real_client, email, LOCKOUT_THRESHOLD)
@@ -102,20 +109,13 @@ async def test_lockout_persists_through_real_session(real_client, committed_user
         "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
     )
     assert locked.status_code == 401
-    assert "Too many failed attempts" in locked.json()["detail"]
+    assert "sign-in is paused" in locked.json()["detail"]
 
     async with AsyncSessionLocal() as session:
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
         assert user.locked_until is not None
-        rows = (
-            await session.execute(
-                select(AuditLog).where(
-                    AuditLog.action == "login_failed", AuditLog.actor_id == committed_user.id
-                )
-            )
-        ).scalars().all()
-        reasons = sorted(row.log_metadata["reason"] for row in rows)
+        reasons = await _login_failed_reasons(session, committed_user.id)
         assert reasons == ["account_locked"] + ["bad_credentials"] * LOCKOUT_THRESHOLD
 
 
@@ -133,14 +133,15 @@ async def test_parallel_wrong_passwords_cannot_slip_past_the_lockout(real_client
         )
     )
 
-    details = sorted(response.json()["detail"] for response in responses)
-    assert details == ["Invalid email or password"] * LOCKOUT_THRESHOLD + [
-        "Too many failed attempts — try again in a few minutes"
-    ] * (attempts - LOCKOUT_THRESHOLD)
+    assert {response.status_code for response in responses} == {401}
 
     async with AsyncSessionLocal() as session:
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
+        reasons = await _login_failed_reasons(session, committed_user.id)
+    assert reasons == ["account_locked"] * (attempts - LOCKOUT_THRESHOLD) + [
+        "bad_credentials"
+    ] * LOCKOUT_THRESHOLD
 
 
 async def test_login_gives_up_when_the_account_row_stays_locked(
@@ -157,8 +158,9 @@ async def test_login_gives_up_when_the_account_row_stays_locked(
             ),
             timeout=5,
         )
-    assert response.status_code == 409
-    assert "try again" in response.json()["detail"]
+    # Same answer as any other rejection: only a real account can be busy.
+    assert response.status_code == 401
+    assert "Invalid email or password" in response.json()["detail"]
 
 
 async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(
@@ -172,14 +174,21 @@ async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(
         await fail_login(real_client, committed_user.email, 1)
 
     async with AsyncSessionLocal() as session:
-        rows = (
-            await session.execute(
-                select(AuditLog).where(
-                    AuditLog.action == "login_failed", AuditLog.actor_id == committed_user.id
-                )
-            )
-        ).scalars().all()
-    assert [row.log_metadata["reason"] for row in rows] == ["bad_credentials"]
+        reasons = await _login_failed_reasons(session, committed_user.id)
+    assert reasons == ["bad_credentials"]
+
+
+async def test_a_refresh_token_works_once_even_when_used_in_parallel(real_client, committed_user):
+    login = await real_client.post(
+        "/api/v1/auth/login", json={"email": committed_user.email, "password": PASSWORD}
+    )
+    cookie = {"Cookie": f"refresh_token={login.cookies['refresh_token']}"}
+    real_client.cookies.clear()
+
+    responses = await asyncio.gather(
+        *(real_client.post("/api/v1/auth/refresh", headers=cookie) for _ in range(5))
+    )
+    assert sorted(response.status_code for response in responses) == [200] + [401] * 4
 
 
 async def test_access_denied_persists_through_real_session(real_client):

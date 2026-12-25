@@ -114,6 +114,11 @@ class UserRepository(BaseRepository[User]):
             user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
         await commit_before_error(self.session)
 
+    async def release_login_lock(self) -> None:
+        """Ends the transaction get_for_login started, for a login that has
+        nothing to save and still has slow work to do."""
+        await self.session.commit()
+
     async def reset_failed_login(self, user: User) -> None:
         if user.failed_login_attempts or user.locked_until:
             user.failed_login_attempts = 0

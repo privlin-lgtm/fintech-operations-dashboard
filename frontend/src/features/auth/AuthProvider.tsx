@@ -71,21 +71,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     retry: false,
   })
 
+  const logoutMutation = useMutation({
+    mutationFn: logoutRequest,
+    // Only on success: if the request failed, the httpOnly refresh cookie still
+    // works, and a login screen would wrongly suggest the session is over.
+    onSuccess: () => {
+      setAccessToken(null)
+      setStatus('unauthenticated')
+      queryClient.clear()
+    },
+  })
+
   const loginMutation = useMutation({
     mutationFn: loginRequest,
     onSuccess: (tokens) => {
       setAccessToken(tokens.access_token)
       setStatus('authenticated')
+      logoutMutation.reset()
       void queryClient.invalidateQueries({ queryKey: authKeys.me() })
-    },
-  })
-
-  const logoutMutation = useMutation({
-    mutationFn: logoutRequest,
-    onSettled: () => {
-      setAccessToken(null)
-      setStatus('unauthenticated')
-      queryClient.clear()
     },
   })
 
@@ -97,7 +100,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = useCallback(async () => {
-    await logoutMutation.mutateAsync()
+    try {
+      await logoutMutation.mutateAsync()
+    } catch {
+      // Reported through logoutFailed.
+    }
   }, [logoutMutation])
 
   const value = useMemo<AuthContextValue>(
@@ -111,12 +118,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         logoutMutation.isPending,
       login,
       logout,
+      logoutFailed: logoutMutation.isError,
     }),
     [
       status,
       login,
       loginMutation.isPending,
       logout,
+      logoutMutation.isError,
       logoutMutation.isPending,
       userQuery.data,
       userQuery.isLoading,

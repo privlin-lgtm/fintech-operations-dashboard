@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.core.exceptions import AuthenticationError
+from app.core.exceptions import AuthenticationError, ConflictError
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -22,6 +22,12 @@ from app.schemas.auth import LoginRequest, TokenResponse
 # point at yet (e.g. a failed login against an email that matches no user).
 _UNKNOWN_RESOURCE = UUID(int=0)
 
+# Shown for an unknown email, a wrong password and a locked account alike.
+_LOGIN_REJECTED = (
+    "Invalid email or password. After several failed attempts, "
+    "sign-in is paused for a few minutes."
+)
+
 
 class AuthService:
     def __init__(
@@ -34,52 +40,65 @@ class AuthService:
         self.refresh_token_repo = refresh_token_repo
         self.audit_repo = audit_repo
 
+    def _record_rejected_login(self, user: User | None, email: str, reason: str) -> None:
+        self.audit_repo.record_security_event(
+            actor_id=user.id if user else None,
+            action="login_failed",
+            resource_type="user",
+            resource_id=user.id if user else _UNKNOWN_RESOURCE,
+            metadata={"email": email, "reason": reason},
+        )
+
     async def authenticate(self, credentials: LoginRequest) -> User:
-        user = await self.user_repo.get_for_login(credentials.email)
+        """Until the password has been verified, every rejection reads the
+        same and costs one password check, so that a caller can't find out
+        which emails are registered. Audit entries carry the real reason, and
+        are queued before a failure is counted so they are kept even if saving
+        the count fails."""
+        email = credentials.email
+        try:
+            user = await self.user_repo.get_for_login(email)
+        except ConflictError as exc:
+            self._record_rejected_login(None, email, "account_busy")
+            raise AuthenticationError(_LOGIN_REJECTED) from exc
 
         if user is not None and user.locked_until and user.locked_until > datetime.now(UTC):
-            self.audit_repo.record_security_event(
-                actor_id=user.id,
-                action="login_failed",
-                resource_type="user",
-                resource_id=user.id,
-                metadata={"reason": "account_locked"},
-            )
-            raise AuthenticationError(
-                "Too many failed attempts — try again in a few minutes"
-            )
+            self._record_rejected_login(user, email, "account_locked")
+            await self.user_repo.release_login_lock()
+            verify_password(credentials.password, user.hashed_password)
+            raise AuthenticationError(_LOGIN_REJECTED)
 
-        if user is None or not verify_password(credentials.password, user.hashed_password):
-            # Audited before the count is saved, so the entry is kept even if
-            # saving the count fails. Same order for a wrong MFA code below.
-            self.audit_repo.record_security_event(
-                actor_id=user.id if user else None,
-                action="login_failed",
-                resource_type="user",
-                resource_id=user.id if user else _UNKNOWN_RESOURCE,
-                metadata={"email": credentials.email, "reason": "bad_credentials"},
-            )
+        if not verify_password(credentials.password, user.hashed_password if user else None):
+            self._record_rejected_login(user, email, "bad_credentials")
             if user is not None:
                 await self.user_repo.record_failed_login(user)
-            raise AuthenticationError("Invalid email or password")
+            raise AuthenticationError(_LOGIN_REJECTED)
+        assert user is not None  # verify_password is False without an account
 
         if not user.is_active:
+            self._record_rejected_login(user, email, "account_deactivated")
             raise AuthenticationError("User account is deactivated")
 
         if user.mfa_enabled:
             if not credentials.mfa_code:
+                # Not counted as a failure: it is the first step of every
+                # MFA sign-in from the login page.
+                self._record_rejected_login(user, email, "mfa_code_missing")
                 raise AuthenticationError("MFA code required")
-            plain_secret = decrypt_mfa_secret(user.mfa_secret) if user.mfa_secret else ""
-            if not verify_mfa_code(plain_secret, credentials.mfa_code):
-                self.audit_repo.record_security_event(
-                    actor_id=user.id,
-                    action="login_failed",
-                    resource_type="user",
-                    resource_id=user.id,
-                    metadata={"reason": "bad_mfa_code"},
+            step = (
+                verify_mfa_code(
+                    decrypt_mfa_secret(user.mfa_secret),
+                    credentials.mfa_code,
+                    last_used_step=user.mfa_last_used_step,
                 )
+                if user.mfa_secret
+                else None
+            )
+            if step is None:
+                self._record_rejected_login(user, email, "bad_mfa_code")
                 await self.user_repo.record_failed_login(user)
                 raise AuthenticationError("Invalid MFA code")
+            user.mfa_last_used_step = step
 
         await self.user_repo.reset_failed_login(user)
         return user
@@ -113,7 +132,10 @@ class AuthService:
         # Rotate: this refresh token is single-use. A reused (already-revoked)
         # token can never mint a new pair, which is what makes a stolen-and-
         # replayed refresh token detectable rather than silently working.
-        await self.refresh_token_repo.revoke(stored)
+        # The revoke itself decides: a parallel request may have used the token
+        # since it was read above.
+        if not await self.refresh_token_repo.revoke(stored):
+            raise AuthenticationError("Refresh token has been revoked or has expired")
         return await self._issue_tokens(user)
 
     async def logout(self, refresh_token: str | None, actor: User) -> None:
