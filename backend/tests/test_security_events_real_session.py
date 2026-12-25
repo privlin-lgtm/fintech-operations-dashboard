@@ -143,6 +143,45 @@ async def test_parallel_wrong_passwords_cannot_slip_past_the_lockout(real_client
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
 
 
+async def test_login_gives_up_when_the_account_row_stays_locked(
+    real_client, committed_user, monkeypatch
+):
+    """A waiting login holds a pooled connection, so the wait must be bounded."""
+    monkeypatch.setattr("app.repositories.user.LOGIN_LOCK_TIMEOUT_MS", 200)
+    async with AsyncSessionLocal() as holder:
+        await holder.get(User, committed_user.id, with_for_update=True)
+        response = await asyncio.wait_for(
+            real_client.post(
+                "/api/v1/auth/login",
+                json={"email": committed_user.email, "password": PASSWORD},
+            ),
+            timeout=5,
+        )
+    assert response.status_code == 409
+    assert "try again" in response.json()["detail"]
+
+
+async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(
+    real_client, committed_user, monkeypatch
+):
+    async def broken_commit(session):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("app.repositories.user.commit_before_error", broken_commit)
+    with pytest.raises(RuntimeError):
+        await fail_login(real_client, committed_user.email, 1)
+
+    async with AsyncSessionLocal() as session:
+        rows = (
+            await session.execute(
+                select(AuditLog).where(
+                    AuditLog.action == "login_failed", AuditLog.actor_id == committed_user.id
+                )
+            )
+        ).scalars().all()
+    assert [row.log_metadata["reason"] for row in rows] == ["bad_credentials"]
+
+
 async def test_access_denied_persists_through_real_session(real_client):
     try:
         response = await real_client.get("/api/v1/auth/me")

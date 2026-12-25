@@ -35,6 +35,18 @@ def add_security_write(session: AsyncSession, write: SecurityWrite) -> None:
     session.info.setdefault(_SECURITY_WRITES, []).append(write)
 
 
+async def commit_before_error(session: AsyncSession) -> None:
+    """Commit now, for a caller about to raise whose write must be saved while
+    it still holds a row lock (a queued security write runs too late for that).
+
+    Commits everything pending on the session and releases its locks, so use
+    it only where nothing else has been written. Shielded so a client that
+    hangs up can't stop the commit.
+    """
+    with anyio.CancelScope(shield=True):
+        await session.commit()
+
+
 engine: AsyncEngine = create_async_engine(
     str(settings.database_url),
     echo=settings.database_echo,
@@ -55,8 +67,9 @@ async def session_scope(
     session_factory: Callable[[], AsyncSession],
 ) -> AsyncIterator[AsyncSession]:
     """One request = one unit of work: commit if the request succeeds, roll
-    back if anything raises. Shared by get_db_session and the test client so
-    tests exercise the same commit/rollback rules as the running app."""
+    back if anything raises (except what commit_before_error already saved).
+    Shared by get_db_session and the test client so tests exercise the same
+    commit/rollback rules as the running app."""
     async with session_factory() as session:
         try:
             yield session

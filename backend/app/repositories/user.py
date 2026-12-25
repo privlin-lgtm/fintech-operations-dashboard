@@ -1,16 +1,21 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-import anyio
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
+from app.core.exceptions import ConflictError
+from app.db.session import commit_before_error
 from app.models.role import Role
 from app.models.user import User
 from app.repositories.base import BaseRepository
 
 settings = get_settings()
+
+LOGIN_LOCK_TIMEOUT_MS = 5000
+_LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL error code when lock_timeout expires
 
 
 class UserRepository(BaseRepository[User]):
@@ -23,14 +28,27 @@ class UserRepository(BaseRepository[User]):
         raised it, and every one gets its password checked.
 
         key_share: other transactions can still insert rows that reference
-        the user (audit entries, refresh tokens) while the lock is held."""
+        the user (audit entries, refresh tokens) while the lock is held.
+
+        The wait is bounded because a waiting login keeps its pooled
+        connection: a row lock that never clears must not drain the pool."""
         stmt = (
-            select(User)
+            self._base_query()
             .options(selectinload(User.role))
-            .where(User.email == email, User.deleted_at.is_(None))
+            .where(User.email == email)
             .with_for_update(of=User, key_share=True)
         )
-        result = await self.session.execute(stmt)
+        await self.session.execute(
+            text(f"SET LOCAL lock_timeout = {int(LOGIN_LOCK_TIMEOUT_MS)}")
+        )
+        try:
+            result = await self.session.execute(stmt)
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+                raise ConflictError(
+                    "Another sign-in to this account is in progress — try again in a moment"
+                ) from exc
+            raise
         return result.scalar_one_or_none()
 
     async def get_active_by_id(self, user_id: UUID) -> User | None:
@@ -83,11 +101,9 @@ class UserRepository(BaseRepository[User]):
         guessing gets slower with every additional attempt instead of a flat
         lockout window an attacker can just wait out.
 
-        Takes the user locked by get_for_login, and commits here instead of
-        at the end of the request. The caller is about to raise, which rolls
-        the request back; and the count must be saved before the lock is
-        released, or the next waiting attempt would read the old one. (A
-        queued security write runs after the rollback, which is too late.)"""
+        Expects the row locked by get_for_login. Commits the session, because
+        the count must be saved before the lock is released: otherwise the
+        next waiting attempt would read the old one."""
         user.failed_login_attempts += 1
         if user.failed_login_attempts >= settings.login_lockout_threshold:
             overage = user.failed_login_attempts - settings.login_lockout_threshold
@@ -96,9 +112,7 @@ class UserRepository(BaseRepository[User]):
                 settings.login_lockout_max_seconds,
             )
             user.locked_until = datetime.now(UTC) + timedelta(seconds=delay)
-        # Shielded so a client that hangs up can't avoid being counted.
-        with anyio.CancelScope(shield=True):
-            await self.session.commit()
+        await commit_before_error(self.session)
 
     async def reset_failed_login(self, user: User) -> None:
         if user.failed_login_attempts or user.locked_until:
