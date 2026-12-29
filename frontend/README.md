@@ -60,7 +60,7 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-The Playwright config starts the backend and Vite dev server automatically, runs migrations, and seeds deterministic desk data via `backend/scripts/seed_e2e.py`.
+The Playwright config starts the backend and Vite dev server automatically, runs migrations, and seeds deterministic desk data via `backend/scripts/seed_e2e.py`. Stop anything already running on port 8000 first: the tests always start their own backend, and the run stops with an error if that port is taken.
 
 E2E credentials (seeded on each run):
 

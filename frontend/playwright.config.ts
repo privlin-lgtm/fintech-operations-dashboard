@@ -41,7 +41,10 @@ export default defineConfig({
       command: `"${pythonBin}" -m uvicorn app.main:app --host 127.0.0.1 --port 8000`,
       cwd: backendDir,
       url: 'http://127.0.0.1:8000/health',
-      reuseExistingServer: !process.env.CI,
+      // Never reuse a backend that is already running: it would be on its own
+      // database, not the one global-setup seeds. The run stops with an error
+      // if port 8000 is taken.
+      reuseExistingServer: false,
       env: {
         ...process.env,
         DATABASE_URL: e2eDatabaseUrl,
