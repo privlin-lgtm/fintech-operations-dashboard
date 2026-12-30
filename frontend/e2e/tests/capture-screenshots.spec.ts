@@ -18,8 +18,8 @@ import { TransactionsPage } from '../pages/transactions.page'
 //
 // E2E_SEED=demo makes global-setup migrate and seed a fintech_ops_demo
 // database and points the backend at it. Stop any backend already running
-// on port 8000 first: Playwright reuses it, and it would be on the wrong
-// database.
+// on port 8000 first: Playwright starts its own and stops with an error if
+// the port is taken.
 test.skip(Boolean(process.env.CI), 'manual portfolio capture script, not part of the CI e2e run')
 test.skip(
   process.env.E2E_SEED !== 'demo',
