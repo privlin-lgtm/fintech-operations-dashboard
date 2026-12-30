@@ -1,6 +1,7 @@
 from typing import Any, NotRequired, TypedDict, Unpack
 from uuid import UUID
 
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import add_security_write
@@ -40,6 +41,20 @@ class AuditLogRepository(BaseRepository[AuditLog]):
     async def record(self, **fields: Unpack[AuditFields]) -> AuditLog:
         """Written with the request: rolled back if the request fails."""
         return await self.add(self._entry(fields))
+
+    async def has_refresh_rejected(self, token_id: UUID) -> bool:
+        """Whether this token's rejection is already on record for this address."""
+        result = await self.session.execute(
+            select(
+                exists().where(
+                    AuditLog.action == "refresh_rejected",
+                    AuditLog.resource_type == "refresh_token",
+                    AuditLog.resource_id == token_id,
+                    AuditLog.ip_address.is_not_distinct_from(self.ip_address),
+                )
+            )
+        )
+        return result.scalar_one()
 
     def record_security_event(self, **fields: Unpack[AuditFields]) -> None:
         """Saved whether or not the request succeeds: use

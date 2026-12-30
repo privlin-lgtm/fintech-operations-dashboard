@@ -333,15 +333,10 @@ async def test_login_costs_the_same_after_bcrypt_rounds_changes(
     assert len(set(work_by_email.values())) == 1, work_by_email
 
 
-async def test_reuse_of_a_refresh_token_is_audited(client, make_user, db_session):
+async def test_account_without_a_password_hash_is_an_ordinary_failure(
+    client, make_user, db_session
+):
     user = await make_user(email="ava@example.com")
-    await _login(client, "ava@example.com")
-    used = client.cookies.get("refresh_token")
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 200
-    assert await _audit_rows(db_session, "refresh_token_reused") == []
-
-    client.cookies.set("refresh_token", used, path="/api/v1/auth")
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
-
-    rows = await _audit_rows(db_session, "refresh_token_reused")
-    assert [(r.actor_id, r.resource_id) for r in rows] == [(user.id, user.id)]
+    user.hashed_password = ""
+    await db_session.flush()
+    await _fail_login(client, "ava@example.com", 1)

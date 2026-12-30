@@ -11,12 +11,13 @@ import random
 import threading
 import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
@@ -290,6 +291,39 @@ async def test_logout_leaves_other_sessions_of_the_user_alone(real_client, commi
 
     assert (await _refresh(real_client, laptop)).status_code == 401
     assert (await _refresh(real_client, phone)).status_code == 200
+
+
+async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_user):
+    """With why it was revoked: only one that was already exchanged for a new
+    token points to a stolen copy."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+    for _ in range(3):  # recorded once, or a loop could flood the audit log
+        assert (await _refresh(real_client, first)).status_code == 401
+
+    assert (await _logout(real_client, bearer, second)).status_code == 204
+    assert (await _refresh(real_client, second)).status_code == 401
+
+    async with AsyncSessionLocal() as session:
+        rows = await session.execute(
+            select(AuditLog)
+            .where(AuditLog.action == "refresh_rejected", AuditLog.actor_id == committed_user.id)
+            .order_by(AuditLog.created_at)
+        )
+        assert [row.log_metadata["reason"] for row in rows.scalars()] == ["reused", "signed_out"]
+
+
+async def test_expiry_of_a_stored_refresh_token_is_enforced(real_client, committed_user):
+    """Also when it was shortened after the token was issued."""
+    _, token = await _login_session(real_client, committed_user.email)
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == committed_user.id)
+            .values(expires_at=datetime.now(UTC))
+        )
+        await session.commit()
+    assert (await _refresh(real_client, token)).status_code == 401
 
 
 async def test_access_denied_persists_through_real_session(real_client):

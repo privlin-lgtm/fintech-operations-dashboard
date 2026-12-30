@@ -47,7 +47,12 @@ function tokenUserId(token: string | null): string | null {
   }
 }
 
-const REFRESH_TIMEOUT_MS = 30_000
+const LOCK_HOLDER_TIMEOUT_MS = 30_000
+
+/** For requests made under oneTabAtATime: other tabs are waiting, so they must not hang. */
+export function lockHolderTimeout(): AbortSignal {
+  return AbortSignal.timeout(LOCK_HOLDER_TIMEOUT_MS)
+}
 
 let refreshPromise: Promise<void> | null = null
 let sessionExpiredHandler: (() => void) | null = null
@@ -66,8 +71,7 @@ async function refreshAccessToken(): Promise<void> {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json' },
-    // Other tabs wait for this one (see oneTabAtATime), so it must not hang.
-    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+    signal: lockHolderTimeout(),
   })
 
   if (!response.ok) {
@@ -89,9 +93,11 @@ async function refreshAccessToken(): Promise<void> {
 /**
  * Tabs share the refresh cookie, and the server accepts each token once. Taking
  * turns means a second tab sends the cookie the first one just received,
- * instead of the same one again. Browsers without Web Locks skip the queue.
+ * instead of the same one again. Sign-in takes a turn too, so that a refresh
+ * for the previous user can't finish after it and put their cookie back.
+ * Browsers without Web Locks skip the queue.
  */
-function oneTabAtATime(task: () => Promise<void>): Promise<void> {
+export function oneTabAtATime<T>(task: () => Promise<T>): Promise<T> {
   return navigator.locks ? navigator.locks.request('auth-refresh', task) : task()
 }
 

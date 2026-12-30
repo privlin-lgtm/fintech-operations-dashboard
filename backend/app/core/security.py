@@ -47,7 +47,7 @@ def verify_password(
     if rounds is None:
         rounds = settings.bcrypt_rounds
     try:
-        if hashed_password is None:
+        if not hashed_password:
             _spend_check(plain_password, rounds)
             return False
         matches = pwd_context.verify(plain_password, hashed_password)

@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, apiRequest, getAccessToken, setAccessToken, setSessionExpiredHandler } from '@/lib/api'
+import { login } from '@/features/auth/authApi'
+import {
+  ApiError,
+  apiRequest,
+  ensureFreshToken,
+  getAccessToken,
+  setAccessToken,
+  setSessionExpiredHandler,
+} from '@/lib/api'
 
 function jsonResponse(body: unknown, init: { status?: number } = {}): Response {
   const status = init.status ?? 200
@@ -177,6 +185,38 @@ describe('lib/api', () => {
     expect((error as ApiError).status).toBe(422)
     expect((error as ApiError).detail).toBe('Owner id: Input should be a valid UUID')
     expect((error as ApiError).message).toBe('Owner id: Input should be a valid UUID')
+  })
+
+  it('signs in only after a refresh under way in any tab has finished', async () => {
+    // Both responses set the shared refresh cookie. Overlapping, the refresh
+    // could put the previous user's cookie back over the new one.
+    let queue: Promise<unknown> = Promise.resolve()
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: (_name: string, task: () => Promise<unknown>) => {
+          const result = queue.then(task)
+          queue = result.catch(() => undefined)
+          return result
+        },
+      },
+    })
+    let finishRefresh = () => {}
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRefresh = () => resolve(jsonResponse({ access_token: 'old', token_type: 'bearer' }))
+        }),
+    )
+    fetchMock.mockResolvedValueOnce(jsonResponse({ access_token: 'new', token_type: 'bearer' }))
+
+    const refresh = ensureFreshToken()
+    const signIn = login({ email: 'b@example.com', password: 'correct-horse-battery' })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    finishRefresh()
+    await refresh
+    await expect(signIn).resolves.toMatchObject({ access_token: 'new' })
   })
 
   describe('when another user signed in from another tab', () => {

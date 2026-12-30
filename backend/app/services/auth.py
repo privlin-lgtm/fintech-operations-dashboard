@@ -132,7 +132,7 @@ class AuthService:
             raise AuthenticationError(str(exc)) from exc
 
         stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
-        if stored is None:
+        if stored is None or stored.expires_at <= datetime.now(UTC):
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
         await self.refresh_token_repo.lock_session(stored)
@@ -140,12 +140,7 @@ class AuthService:
         # can never mint a new pair. The revoke itself decides: a parallel
         # request may have used the token since it was read above.
         if not await self.refresh_token_repo.revoke(stored):
-            self.audit_repo.record_security_event(
-                actor_id=stored.user_id,
-                action="refresh_token_reused",
-                resource_type="user",
-                resource_id=stored.user_id,
-            )
+            await self._record_revoked_token_use(stored)
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
         user = await self.user_repo.get_active_by_id(UUID(payload["sub"]))
@@ -153,6 +148,21 @@ class AuthService:
             raise AuthenticationError("User not found or inactive")
 
         return await self._issue_tokens(user, session_id=stored.session_id)
+
+    async def _record_revoked_token_use(self, token: RefreshToken) -> None:
+        """"reused" can mean a stolen copy (or a response that never reached the
+        browser); "signed_out" is usually a request that was already under way.
+        Once per token and address, so a loop can't flood the audit log."""
+        if await self.audit_repo.has_refresh_rejected(token.id):
+            return
+        replaced = await self.refresh_token_repo.was_replaced(token)
+        self.audit_repo.record_security_event(
+            actor_id=token.user_id,
+            action="refresh_rejected",
+            resource_type="refresh_token",
+            resource_id=token.id,
+            metadata={"reason": "reused" if replaced else "signed_out"},
+        )
 
     async def logout(self, refresh_token: str | None, actor: User) -> None:
         if refresh_token:

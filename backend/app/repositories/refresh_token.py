@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 
 from app.models.refresh_token import RefreshToken
 from app.repositories.base import BaseRepository
@@ -34,6 +34,20 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         await self.session.execute(
             select(func.pg_advisory_xact_lock(func.hashtextextended(str(token.session_id), 0)))
         )
+
+    async def was_replaced(self, token: RefreshToken) -> bool:
+        """Whether this token was exchanged for a newer one, rather than only
+        revoked by a logout."""
+        result = await self.session.execute(
+            select(
+                exists().where(
+                    RefreshToken.user_id == token.user_id,
+                    RefreshToken.session_id == token.session_id,
+                    RefreshToken.created_at > token.created_at,
+                )
+            )
+        )
+        return result.scalar_one()
 
     async def revoke_session(self, token: RefreshToken) -> None:
         """Revokes every token of the login this one came from. Call
