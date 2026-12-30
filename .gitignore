@@ -1,0 +1,3 @@
+# Local settings can hold secrets. Only the example files belong in git.
+.env*
+!.env.example
