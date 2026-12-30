@@ -3,7 +3,7 @@ import { useAuth } from '@/features/auth/useAuth'
 import { formatRoleName } from '@/lib/format'
 
 export function Navbar() {
-  const { user, logout, logoutFailed } = useAuth()
+  const { user, logout, isLoggingOut, logoutFailed } = useAuth()
 
   return (
     <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
@@ -22,7 +22,7 @@ export function Navbar() {
           <p className="text-sm font-medium text-slate-900">{user?.email}</p>
           <p className="text-xs text-slate-500">{formatRoleName(user?.role?.name ?? 'analyst')}</p>
         </div>
-        <Button variant="secondary" size="sm" onClick={() => void logout()}>
+        <Button variant="secondary" size="sm" isLoading={isLoggingOut} onClick={() => void logout()}>
           Sign out
         </Button>
       </div>

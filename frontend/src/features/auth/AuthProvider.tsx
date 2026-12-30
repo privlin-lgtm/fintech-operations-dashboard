@@ -110,10 +110,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isLoading:
         status === 'bootstrapping' ||
         (status === 'authenticated' && userQuery.isLoading) ||
-        loginMutation.isPending ||
-        logoutMutation.isPending,
+        loginMutation.isPending,
       login,
       logout,
+      isLoggingOut: logoutMutation.isPending,
       logoutFailed: logoutMutation.isError,
     }),
     [
