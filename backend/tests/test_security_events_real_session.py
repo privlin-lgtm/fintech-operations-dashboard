@@ -11,12 +11,13 @@ import random
 import threading
 import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
@@ -27,8 +28,10 @@ from app.models.audit_log import AuditLog
 from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
+from app.repositories.user import UserRepository
+from app.services.auth import AuthService
 from tests.helpers import DEFAULT_PASSWORD as PASSWORD
-from tests.helpers import LOCKOUT_THRESHOLD, fail_login
+from tests.helpers import LOCKOUT_THRESHOLD, auth_headers_from_tokens, fail_login, login
 
 # These tests commit real rows, so only run them against a test database.
 pytestmark = pytest.mark.skipif(
@@ -96,9 +99,9 @@ async def committed_user(real_client) -> AsyncGenerator[User, None]:
         await session.commit()
 
 
-async def _login_failed_reasons(session, user_id) -> list[str]:
+async def _audit_reasons(session, user_id, action: str = "login_failed") -> list[str]:
     rows = await session.execute(
-        select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.actor_id == user_id)
+        select(AuditLog).where(AuditLog.action == action, AuditLog.actor_id == user_id)
     )
     return sorted(row.log_metadata["reason"] for row in rows.scalars())
 
@@ -117,7 +120,7 @@ async def test_lockout_persists_through_real_session(real_client, committed_user
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
         assert user.locked_until is not None
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
         assert reasons == ["account_locked"] + ["bad_credentials"] * LOCKOUT_THRESHOLD
 
 
@@ -140,7 +143,7 @@ async def test_parallel_wrong_passwords_cannot_slip_past_the_lockout(real_client
     async with AsyncSessionLocal() as session:
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
     assert reasons == ["account_locked"] * (attempts - LOCKOUT_THRESHOLD) + [
         "bad_credentials"
     ] * LOCKOUT_THRESHOLD
@@ -171,7 +174,7 @@ async def test_parallel_logins_queue_for_unknown_emails_too(real_client, monkeyp
     in_progress = most_at_once = 0
     counter = threading.Lock()
 
-    def slow_verify(plain, hashed):
+    def slow_verify(plain, hashed, **kwargs):
         nonlocal in_progress, most_at_once
         with counter:
             in_progress += 1
@@ -204,7 +207,7 @@ async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(
         await fail_login(real_client, committed_user.email, 1)
 
     async with AsyncSessionLocal() as session:
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
     assert reasons == ["bad_credentials"]
 
 
@@ -219,6 +222,118 @@ async def test_a_refresh_token_works_once_even_when_used_in_parallel(real_client
         *(real_client.post("/api/v1/auth/refresh", headers=cookie) for _ in range(5))
     )
     assert sorted(response.status_code for response in responses) == [200] + [401] * 4
+
+
+async def _login_session(client, email) -> tuple[dict[str, str], str]:
+    """Signs in; returns the bearer header and the refresh token."""
+    bearer = auth_headers_from_tokens(await login(client, email=email))
+    refresh_token = client.cookies["refresh_token"]
+    client.cookies.clear()  # each test sends the cookie it means to
+    return bearer, refresh_token
+
+
+async def _refresh(client, refresh_token: str):
+    response = await client.post(
+        "/api/v1/auth/refresh", headers={"Cookie": f"refresh_token={refresh_token}"}
+    )
+    client.cookies.clear()
+    return response
+
+
+async def _logout(client, bearer: dict[str, str], refresh_token: str):
+    return await client.post(
+        "/api/v1/auth/logout", headers={**bearer, "Cookie": f"refresh_token={refresh_token}"}
+    )
+
+
+async def test_logout_ends_a_session_that_was_refreshed_meanwhile(real_client, committed_user):
+    """The logout request left the browser before the refresh's new cookie arrived."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+
+    assert (await _logout(real_client, bearer, first)).status_code == 204
+
+    assert (await _refresh(real_client, second)).status_code == 401
+
+
+async def test_logout_waits_for_a_refresh_in_progress(real_client, committed_user, monkeypatch):
+    """The replacement token isn't visible to logout until the refresh commits."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    old_token_used, finish_refresh = asyncio.Event(), asyncio.Event()
+    issue_tokens = AuthService._issue_tokens
+
+    async def paused_issue_tokens(self, *args, **kwargs):
+        issued = await issue_tokens(self, *args, **kwargs)
+        old_token_used.set()
+        await finish_refresh.wait()
+        return issued
+
+    monkeypatch.setattr(AuthService, "_issue_tokens", paused_issue_tokens)
+    refresh = asyncio.create_task(_refresh(real_client, first))
+    await asyncio.wait_for(old_token_used.wait(), timeout=5)
+    logout = asyncio.create_task(_logout(real_client, bearer, first))
+    await asyncio.sleep(0.3)  # long enough for logout to reach the database
+    finish_refresh.set()
+    refreshed, logged_out = await asyncio.gather(refresh, logout)
+    monkeypatch.undo()
+
+    assert (refreshed.status_code, logged_out.status_code) == (200, 204)
+    second = refreshed.cookies["refresh_token"]
+    assert (await _refresh(real_client, second)).status_code == 401
+
+
+async def test_logout_leaves_other_sessions_of_the_user_alone(real_client, committed_user):
+    bearer, laptop = await _login_session(real_client, committed_user.email)
+    _, phone = await _login_session(real_client, committed_user.email)
+
+    assert (await _logout(real_client, bearer, laptop)).status_code == 204
+
+    assert (await _refresh(real_client, laptop)).status_code == 401
+    assert (await _refresh(real_client, phone)).status_code == 200
+
+
+async def test_overlapping_logouts_each_end_the_access_tokens_issued_before(
+    real_client, committed_user
+):
+    """Both requests loaded the user before either had saved. A sign-in between
+    them would otherwise get a token that the second logout doesn't end."""
+    async with AsyncSessionLocal() as first, AsyncSessionLocal() as second:
+        user_in_first = await first.get(User, committed_user.id)
+        user_in_second = await second.get(User, committed_user.id)
+        before = user_in_first.token_version
+        for session, user in ((first, user_in_first), (second, user_in_second)):
+            await UserRepository(session).bump_token_version(user)
+            await session.commit()
+        assert user_in_second.token_version == before + 2
+
+
+async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_user):
+    """With why it was revoked: only one that was already exchanged for a new
+    token points to a stolen copy."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+    for _ in range(3):  # recorded once, or a loop could flood the audit log
+        assert (await _refresh(real_client, first)).status_code == 401
+
+    assert (await _logout(real_client, bearer, second)).status_code == 204
+    assert (await _refresh(real_client, second)).status_code == 401
+
+    async with AsyncSessionLocal() as session:
+        reasons = await _audit_reasons(session, committed_user.id, "refresh_rejected")
+    assert reasons == ["reused", "signed_out"]
+
+
+async def test_expiry_of_a_stored_refresh_token_is_enforced(real_client, committed_user):
+    """Also when it was shortened after the token was issued."""
+    _, token = await _login_session(real_client, committed_user.email)
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == committed_user.id)
+            .values(expires_at=datetime.now(UTC))
+        )
+        await session.commit()
+    assert (await _refresh(real_client, token)).status_code == 401
 
 
 async def test_access_denied_persists_through_real_session(real_client):
