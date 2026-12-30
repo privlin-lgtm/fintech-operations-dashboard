@@ -1,13 +1,16 @@
-import { apiRequest } from '@/lib/api'
+import { apiRequest, oneTabAtATime } from '@/lib/api'
 import type { LoginCredentials, TokenResponse } from '@/types/auth'
 import type { User } from '@/types/user'
 
 export async function login(credentials: LoginCredentials): Promise<TokenResponse> {
-  return apiRequest<TokenResponse>('/auth/login', {
-    method: 'POST',
-    body: credentials,
-    skipAuth: true,
-  })
+  return oneTabAtATime((signal) =>
+    apiRequest<TokenResponse>('/auth/login', {
+      method: 'POST',
+      body: credentials,
+      skipAuth: true,
+      signal,
+    }),
+  )
 }
 
 export async function fetchCurrentUser(): Promise<User> {

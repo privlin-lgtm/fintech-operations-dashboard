@@ -26,6 +26,8 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     hashed_password: Mapped[str] = mapped_column(Text, nullable=False)
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     mfa_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Time step of the last accepted TOTP code, so each code works only once.
+    mfa_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Bumped on logout/deactivation; embedded in every access token as "tv" so
     # a previously-issued token can be invalidated on the next request instead
     # of waiting out its remaining lifetime (up to jwt_access_token_expire_minutes).

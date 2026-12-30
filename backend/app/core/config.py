@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_JWT_SECRET = "dev-only-change-me-to-a-long-random-secret-key"
 _DEFAULT_ENCRYPTION_KEY = "2Bah-XiMWI6lN6xpqdk6yhd2WuPUioT_z0H-9txKcgU="
+# The placeholder in .env.example. Both values are public.
+_EXAMPLE_JWT_SECRET = "change-me-to-a-long-random-secret-in-production-min-32-chars"
 _ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
 
 
@@ -47,6 +49,9 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:5173"]
 
     # Security
+    # For new hashes. Stored ones keep the rounds they were made with, and
+    # every login costs as much as the slowest of them, so lowering this doesn't
+    # speed logins up while older hashes remain.
     bcrypt_rounds: int = 12
     # Fernet key protecting mfa_secret at rest — separate from jwt_secret_key
     # so rotating one doesn't force rotating the other.
@@ -80,12 +85,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def guard_deployed_config(self) -> "Settings":
-        # The default secrets are committed in this file, so any environment
-        # other than local development (staging included) must bring its own.
+        # The default and example secrets are committed to the repo, so any
+        # environment other than local development (staging included) must bring its own.
         if not self.is_development:
-            if self.jwt_secret_key == _DEFAULT_JWT_SECRET:
+            if self.jwt_secret_key in (_DEFAULT_JWT_SECRET, _EXAMPLE_JWT_SECRET):
                 raise ValueError(
-                    "JWT_SECRET_KEY is still the default dev value — set a real "
+                    "JWT_SECRET_KEY is still a default or example value — set a real "
                     f"secret before running with APP_ENV={self.app_env}"
                 )
             if self.encryption_key == _DEFAULT_ENCRYPTION_KEY:

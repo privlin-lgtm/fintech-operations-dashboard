@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import pyotp
 import pytest
 from cryptography.fernet import Fernet
@@ -101,6 +104,18 @@ def test_deployed_env_rejects_default_jwt_secret(env):
         Settings(
             app_env=env,
             jwt_secret_key=_DEFAULT_JWT_SECRET,
+            encryption_key=Fernet.generate_key().decode(),
+        )
+
+
+@DEPLOYED_ENVS
+def test_deployed_env_rejects_the_env_example_jwt_secret(env):
+    example = Path(__file__).parents[1] / ".env.example"
+    secret = re.search(r"^JWT_SECRET_KEY=(.+)$", example.read_text(), re.MULTILINE).group(1)
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            app_env=env,
+            jwt_secret_key=secret,
             encryption_key=Fernet.generate_key().decode(),
         )
 

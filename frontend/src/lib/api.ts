@@ -37,6 +37,18 @@ export function getAccessToken(): string | null {
   return accessToken
 }
 
+/** The user id inside an access token, or null if it can't be read. */
+function tokenUserId(token: string | null): string | null {
+  try {
+    const payload = (token ?? '').split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    return (JSON.parse(atob(payload)) as { sub?: string }).sub ?? null
+  } catch {
+    return null
+  }
+}
+
+const TURN_TIMEOUT_MS = 30_000
+
 let refreshPromise: Promise<void> | null = null
 let sessionExpiredHandler: (() => void) | null = null
 
@@ -49,19 +61,42 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
   sessionExpiredHandler = handler
 }
 
-async function refreshAccessToken(): Promise<void> {
+async function refreshAccessToken(signal: AbortSignal): Promise<void> {
   const response = await fetch(`${API_BASE}/auth/refresh`, {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json' },
+    signal,
   })
 
   if (!response.ok) {
-    throw new ApiError('Session expired', response.status)
+    throw new ApiError(
+      response.status === 401 ? 'Session expired' : 'Could not refresh the session',
+      response.status,
+    )
   }
 
   const tokens = (await response.json()) as TokenResponse
+  // Tabs share the refresh cookie. If someone else has signed in from another
+  // tab, it is now theirs, and this tab must not carry on as them.
+  if (accessToken && tokenUserId(tokens.access_token) !== tokenUserId(accessToken)) {
+    throw new ApiError('Another user signed in', 401)
+  }
   setAccessToken(tokens.access_token)
+}
+
+/**
+ * Tabs share the refresh cookie, and the server accepts each token once. Taking
+ * turns means a second tab sends the cookie the first one just received,
+ * instead of the same one again. Sign-in takes a turn too, so that a refresh
+ * for the previous user can't finish after it and put their cookie back.
+ * Browsers without Web Locks skip the queue.
+ *
+ * The task must pass on the signal: other tabs are waiting, so it can't hang.
+ */
+export function oneTabAtATime<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const takeTurn = () => task(AbortSignal.timeout(TURN_TIMEOUT_MS))
+  return navigator.locks ? navigator.locks.request('auth-refresh', takeTurn) : takeTurn()
 }
 
 /**
@@ -73,7 +108,7 @@ async function refreshAccessToken(): Promise<void> {
  * StrictMode double-invoking an effect that calls this on mount).
  */
 export function ensureFreshToken(): Promise<void> {
-  refreshPromise ??= refreshAccessToken().finally(() => {
+  refreshPromise ??= oneTabAtATime(refreshAccessToken).finally(() => {
     refreshPromise = null
   })
   return refreshPromise
@@ -104,20 +139,41 @@ async function rawFetch(path: string, options: RequestOptions): Promise<Response
 }
 
 async function authFetch(path: string, options: RequestOptions, attempt = 0): Promise<Response> {
+  const sentToken = accessToken
   const response = await rawFetch(path, options)
 
   if (response.status !== 401 || options.skipAuth) {
     return response
   }
 
-  if (attempt === 0) {
+  // True once the session this request belonged to has ended and, perhaps,
+  // someone else has signed in here. Then the request must not be repeated as
+  // them, and their session is left alone.
+  const isFromEarlierSession = () =>
+    sentToken !== null && tokenUserId(sentToken) !== tokenUserId(accessToken)
+
+  if (isFromEarlierSession()) {
+    return response
+  }
+
+  let sessionOver = attempt > 0
+  if (!sessionOver) {
     try {
       await ensureFreshToken()
-    } catch {
-      setAccessToken(null)
-      sessionExpiredHandler?.()
+    } catch (error) {
+      // Only a 401 means the session is over. After a timeout, a network
+      // error or a 5xx the refresh cookie may still work, so the user stays
+      // signed in and the caller reports the failure.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        throw error
+      }
+      sessionOver = true
+    }
+    if (isFromEarlierSession()) {
       return response
     }
+  }
+  if (!sessionOver) {
     return authFetch(path, options, attempt + 1)
   }
 

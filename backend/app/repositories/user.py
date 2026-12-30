@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import Integer, cast, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import selectinload
 
@@ -42,14 +42,27 @@ class UserRepository(BaseRepository[User]):
             text(f"SET LOCAL lock_timeout = {int(LOGIN_LOCK_TIMEOUT_MS)}")
         )
         try:
+            # Taken for every email, registered or not: if only real accounts
+            # had to queue, timing parallel logins would reveal them.
+            await self._advisory_lock(f"login:{email.lower()}")
             result = await self.session.execute(stmt)
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
                 raise ConflictError(
-                    "Another sign-in to this account is in progress — try again in a moment"
+                    "Timed out waiting for another login to the same email"
                 ) from exc
             raise
         return result.scalar_one_or_none()
+
+    async def highest_password_rounds(self) -> int:
+        """The most bcrypt rounds of any stored password: the setting, or more
+        if it was lowered since a password was hashed."""
+        # "$2b$12$..." has 12 rounds; anything that isn't a bcrypt hash gives null.
+        rounds = func.substring(User.hashed_password, r"^\$2[a-z]?\$(\d\d)\$")
+        result = await self.session.execute(
+            select(func.max(cast(rounds, Integer))).where(User.deleted_at.is_(None))
+        )
+        return max(result.scalar_one() or 0, settings.bcrypt_rounds)
 
     async def get_active_by_id(self, user_id: UUID) -> User | None:
         stmt = (
@@ -90,7 +103,8 @@ class UserRepository(BaseRepository[User]):
     async def bump_token_version(self, user: User) -> User:
         """Invalidates every access token already issued to this user — the
         'tv' claim they carry stops matching on the very next request."""
-        user.token_version += 1
+        # Added in the database, so overlapping logouts can't write the same number.
+        user.token_version = User.token_version + 1
         await self.session.flush()
         await self.session.refresh(user)
         return user

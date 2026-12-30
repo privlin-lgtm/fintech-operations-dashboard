@@ -19,7 +19,7 @@ dependencies = [
     # removed in 4.1 — pin below that until passlib ships a fix.
     "bcrypt<4.1",
     "python-multipart>=0.0.18",
-    "pyotp>=2.9.0",
+    "pyotp>=2.12.5",  # TOTP.verify_and_get_timecode
     "reportlab>=4.2.0",
     "slowapi>=0.1.9",
 ]

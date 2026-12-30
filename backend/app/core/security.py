@@ -8,6 +8,9 @@ import pyotp
 from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from passlib.exc import PasswordSizeError, PasswordValueError
+from passlib.hash import bcrypt
+from pyotp.exceptions import OTPVerificationError
 
 from app.core.config import get_settings
 
@@ -24,8 +27,36 @@ def hash_password(plain_password: str) -> str:
     return pwd_context.hash(plain_password)
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+def _spend_check(plain_password: str, rounds: int) -> None:
+    """The work of checking a password against a hash with this many rounds.
+    The hash is a well-formed placeholder that belongs to nobody."""
+    pwd_context.verify(plain_password, f"$2b${rounds:02d}${'.' * 53}")
+
+
+def verify_password(
+    plain_password: str, hashed_password: str | None, *, rounds: int | None = None
+) -> bool:
+    """Always does the work of one check at `rounds` (default: the BCRYPT_ROUNDS
+    setting), so response time tells the caller nothing about the account. Pass
+    None when no account matched.
+
+    A hash keeps the rounds it was made with. One with fewer is topped up:
+    each round doubles the work, so a check at n rounds plus one each at n,
+    n+1, ... m-1 equals one at m. One with more can't be made cheaper, so
+    `rounds` must be at least the highest in use."""
+    if rounds is None:
+        rounds = settings.bcrypt_rounds
+    try:
+        if not hashed_password:
+            _spend_check(plain_password, rounds)
+            return False
+        matches = pwd_context.verify(plain_password, hashed_password)
+        for step in range(bcrypt.from_string(hashed_password).rounds, rounds):
+            _spend_check(plain_password, step)
+    except (PasswordSizeError, PasswordValueError):
+        # Input bcrypt refuses to hash can't be anyone's password.
+        return False
+    return matches
 
 
 def create_access_token(
@@ -129,8 +160,18 @@ def decrypt_mfa_secret(encrypted_secret: str) -> str:
         raise ValueError("MFA secret could not be decrypted") from exc
 
 
-def verify_mfa_code(secret: str, code: str) -> bool:
-    return pyotp.TOTP(secret).verify(code, valid_window=1)
+def verify_mfa_code(secret: str, code: str, *, last_used_step: int | None = None) -> int | None:
+    """Returns the time step the code belongs to, or None if it is wrong. The
+    previous and next steps are accepted too, to allow for clock drift. Steps
+    up to last_used_step are refused: store the returned step and pass it back
+    next time, so that a code can't be used twice."""
+    try:
+        step = pyotp.TOTP(secret).verify_and_get_timecode(code, valid_window=1)
+    except OTPVerificationError:
+        return None
+    if last_used_step is not None and step <= last_used_step:
+        return None
+    return step
 
 
 def generate_opaque_token() -> str:

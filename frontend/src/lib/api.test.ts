@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, apiRequest, getAccessToken, setAccessToken, setSessionExpiredHandler } from '@/lib/api'
+import { login } from '@/features/auth/authApi'
+import {
+  ApiError,
+  apiRequest,
+  ensureFreshToken,
+  getAccessToken,
+  setAccessToken,
+  setSessionExpiredHandler,
+} from '@/lib/api'
 
 function jsonResponse(body: unknown, init: { status?: number } = {}): Response {
   const status = init.status ?? 200
@@ -177,5 +185,108 @@ describe('lib/api', () => {
     expect((error as ApiError).status).toBe(422)
     expect((error as ApiError).detail).toBe('Owner id: Input should be a valid UUID')
     expect((error as ApiError).message).toBe('Owner id: Input should be a valid UUID')
+  })
+
+  it('signs in only after a refresh under way in any tab has finished', async () => {
+    // Both responses set the shared refresh cookie. Overlapping, the refresh
+    // could put the previous user's cookie back over the new one.
+    let queue: Promise<unknown> = Promise.resolve()
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: (_name: string, task: () => Promise<unknown>) => {
+          const result = queue.then(task)
+          queue = result.catch(() => undefined)
+          return result
+        },
+      },
+    })
+    let finishRefresh = () => {}
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRefresh = () => resolve(jsonResponse({ access_token: 'old', token_type: 'bearer' }))
+        }),
+    )
+    fetchMock.mockResolvedValueOnce(jsonResponse({ access_token: 'new', token_type: 'bearer' }))
+
+    const refresh = ensureFreshToken()
+    const signIn = login({ email: 'b@example.com', password: 'correct-horse-battery' })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    finishRefresh()
+    await refresh
+    await expect(signIn).resolves.toMatchObject({ access_token: 'new' })
+  })
+
+  describe('when another user signed in from another tab', () => {
+    // Tabs share the refresh cookie, so refreshing now returns the other user's token.
+    const tokenFor = (userId: string, nonce = '') =>
+      `h.${btoa(JSON.stringify({ sub: userId, nonce })).replace(/=+$/, '')}.s`
+
+    it('ends this tab’s session instead of repeating the request as the other user', async () => {
+      const handler = vi.fn()
+      setSessionExpiredHandler(handler)
+      setAccessToken(tokenFor('user-a'))
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({}, { status: 401 })) // original
+        .mockResolvedValueOnce(jsonResponse({ access_token: tokenFor('user-b'), token_type: 'bearer' }))
+        .mockResolvedValue(jsonResponse({ id: '1' }))
+
+      await expect(apiRequest('/cases/1/close', { method: 'POST' })).rejects.toMatchObject({ status: 401 })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(getAccessToken()).toBeNull()
+    })
+
+    it('does not repeat a request from an earlier session as the user now signed in', async () => {
+      const handler = vi.fn()
+      setSessionExpiredHandler(handler)
+      setAccessToken(tokenFor('user-a'))
+      fetchMock.mockImplementationOnce(async () => {
+        // While this request was under way, this tab signed out and in again.
+        setAccessToken(tokenFor('user-b'))
+        return jsonResponse({}, { status: 401 })
+      })
+      fetchMock.mockResolvedValue(jsonResponse({ access_token: tokenFor('user-b', '2'), token_type: 'bearer' }))
+
+      await expect(apiRequest('/cases/1/close', { method: 'POST' })).rejects.toMatchObject({ status: 401 })
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(handler).not.toHaveBeenCalled()
+      expect(getAccessToken()).toBe(tokenFor('user-b'))
+    })
+
+    it.each([
+      ['succeeds', { access_token: tokenFor('user-b', '2'), token_type: 'bearer' }, 200],
+      ['fails', {}, 401],
+    ])('leaves a session that began during the refresh alone when the refresh %s', async (_, body, status) => {
+      const handler = vi.fn()
+      setSessionExpiredHandler(handler)
+      setAccessToken(tokenFor('user-a'))
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({}, { status: 401 })) // original
+        .mockImplementationOnce(async () => {
+          setAccessToken(tokenFor('user-b'))
+          return jsonResponse(body, { status })
+        })
+
+      await expect(apiRequest('/cases/1/close', { method: 'POST' })).rejects.toMatchObject({ status: 401 })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(handler).not.toHaveBeenCalled()
+      expect(getAccessToken()).not.toBeNull()
+    })
+
+    it('still refreshes and retries for the same user', async () => {
+      setAccessToken(tokenFor('user-a'))
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({}, { status: 401 }))
+        .mockResolvedValueOnce(jsonResponse({ access_token: tokenFor('user-a', '2'), token_type: 'bearer' }))
+        .mockResolvedValueOnce(jsonResponse({ id: '1' }))
+
+      await expect(apiRequest('/cases/1')).resolves.toEqual({ id: '1' })
+    })
   })
 })
