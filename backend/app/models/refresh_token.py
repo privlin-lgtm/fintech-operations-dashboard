@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import DateTime, ForeignKey, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -25,7 +25,7 @@ class RefreshToken(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Shared by a login's token and every token it is later exchanged for, so
     # that signing out ends the session whichever of them the request carried.
     session_id: Mapped[UUID] = mapped_column(
-        nullable=False, default=uuid4, server_default=text("gen_random_uuid()")
+        nullable=False, server_default=text("gen_random_uuid()")
     )
     token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -35,5 +35,5 @@ class RefreshToken(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     user: Mapped["User"] = relationship("User")
 
     @property
-    def is_active(self) -> bool:
-        return self.revoked_at is None and self.expires_at > datetime.now(UTC)
+    def is_expired(self) -> bool:
+        return self.expires_at <= datetime.now(UTC)

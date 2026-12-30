@@ -1,14 +1,14 @@
-import { apiRequest, lockHolderTimeout, oneTabAtATime } from '@/lib/api'
+import { apiRequest, oneTabAtATime } from '@/lib/api'
 import type { LoginCredentials, TokenResponse } from '@/types/auth'
 import type { User } from '@/types/user'
 
 export async function login(credentials: LoginCredentials): Promise<TokenResponse> {
-  return oneTabAtATime(() =>
+  return oneTabAtATime((signal) =>
     apiRequest<TokenResponse>('/auth/login', {
       method: 'POST',
       body: credentials,
       skipAuth: true,
-      signal: lockHolderTimeout(),
+      signal,
     }),
   )
 }

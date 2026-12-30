@@ -18,6 +18,12 @@ class BaseRepository(Generic[ModelT]):
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def _advisory_lock(self, key: str) -> None:
+        """Held until this transaction ends."""
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0)))
+        )
+
     def _base_query(self) -> Select[tuple[ModelT]]:
         stmt = select(self.model)
         if hasattr(self.model, "deleted_at"):

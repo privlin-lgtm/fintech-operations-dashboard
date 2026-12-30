@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import exists, select, update
 
 from app.models.refresh_token import RefreshToken
 from app.repositories.base import BaseRepository
@@ -31,9 +31,7 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         """Held until this transaction ends. Refresh and logout both take it:
         otherwise a logout can't see, and so can't revoke, the replacement
         token of a refresh that hasn't committed yet."""
-        await self.session.execute(
-            select(func.pg_advisory_xact_lock(func.hashtextextended(str(token.session_id), 0)))
-        )
+        await self._advisory_lock(f"session:{token.session_id}")
 
     async def was_replaced(self, token: RefreshToken) -> bool:
         """Whether this token was exchanged for a newer one, rather than only

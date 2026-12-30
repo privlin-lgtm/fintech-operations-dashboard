@@ -132,7 +132,7 @@ class AuthService:
             raise AuthenticationError(str(exc)) from exc
 
         stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
-        if stored is None or stored.expires_at <= datetime.now(UTC):
+        if stored is None or stored.is_expired:
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
         await self.refresh_token_repo.lock_session(stored)

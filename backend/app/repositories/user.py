@@ -44,9 +44,7 @@ class UserRepository(BaseRepository[User]):
         try:
             # Taken for every email, registered or not: if only real accounts
             # had to queue, timing parallel logins would reveal them.
-            await self.session.execute(
-                select(func.pg_advisory_xact_lock(func.hashtextextended(email.lower(), 0)))
-            )
+            await self._advisory_lock(f"login:{email.lower()}")
             result = await self.session.execute(stmt)
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:

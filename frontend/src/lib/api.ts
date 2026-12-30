@@ -47,12 +47,7 @@ function tokenUserId(token: string | null): string | null {
   }
 }
 
-const LOCK_HOLDER_TIMEOUT_MS = 30_000
-
-/** For requests made under oneTabAtATime: other tabs are waiting, so they must not hang. */
-export function lockHolderTimeout(): AbortSignal {
-  return AbortSignal.timeout(LOCK_HOLDER_TIMEOUT_MS)
-}
+const TURN_TIMEOUT_MS = 30_000
 
 let refreshPromise: Promise<void> | null = null
 let sessionExpiredHandler: (() => void) | null = null
@@ -66,12 +61,12 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
   sessionExpiredHandler = handler
 }
 
-async function refreshAccessToken(): Promise<void> {
+async function refreshAccessToken(signal: AbortSignal): Promise<void> {
   const response = await fetch(`${API_BASE}/auth/refresh`, {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json' },
-    signal: lockHolderTimeout(),
+    signal,
   })
 
   if (!response.ok) {
@@ -96,9 +91,12 @@ async function refreshAccessToken(): Promise<void> {
  * instead of the same one again. Sign-in takes a turn too, so that a refresh
  * for the previous user can't finish after it and put their cookie back.
  * Browsers without Web Locks skip the queue.
+ *
+ * The task must pass on the signal: other tabs are waiting, so it can't hang.
  */
-export function oneTabAtATime<T>(task: () => Promise<T>): Promise<T> {
-  return navigator.locks ? navigator.locks.request('auth-refresh', task) : task()
+export function oneTabAtATime<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const takeTurn = () => task(AbortSignal.timeout(TURN_TIMEOUT_MS))
+  return navigator.locks ? navigator.locks.request('auth-refresh', takeTurn) : takeTurn()
 }
 
 /**
@@ -158,7 +156,8 @@ async function authFetch(path: string, options: RequestOptions, attempt = 0): Pr
     return response
   }
 
-  if (attempt === 0) {
+  let sessionOver = attempt > 0
+  if (!sessionOver) {
     try {
       await ensureFreshToken()
     } catch (error) {
@@ -168,15 +167,13 @@ async function authFetch(path: string, options: RequestOptions, attempt = 0): Pr
       if (!(error instanceof ApiError && error.status === 401)) {
         throw error
       }
-      if (!isFromEarlierSession()) {
-        setAccessToken(null)
-        sessionExpiredHandler?.()
-      }
-      return response
+      sessionOver = true
     }
     if (isFromEarlierSession()) {
       return response
     }
+  }
+  if (!sessionOver) {
     return authFetch(path, options, attempt + 1)
   }
 

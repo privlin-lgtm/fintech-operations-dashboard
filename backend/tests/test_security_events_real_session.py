@@ -30,7 +30,7 @@ from app.models.role import Role
 from app.models.user import User
 from app.services.auth import AuthService
 from tests.helpers import DEFAULT_PASSWORD as PASSWORD
-from tests.helpers import LOCKOUT_THRESHOLD, fail_login
+from tests.helpers import LOCKOUT_THRESHOLD, auth_headers_from_tokens, fail_login, login
 
 # These tests commit real rows, so only run them against a test database.
 pytestmark = pytest.mark.skipif(
@@ -98,9 +98,9 @@ async def committed_user(real_client) -> AsyncGenerator[User, None]:
         await session.commit()
 
 
-async def _login_failed_reasons(session, user_id) -> list[str]:
+async def _audit_reasons(session, user_id, action: str = "login_failed") -> list[str]:
     rows = await session.execute(
-        select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.actor_id == user_id)
+        select(AuditLog).where(AuditLog.action == action, AuditLog.actor_id == user_id)
     )
     return sorted(row.log_metadata["reason"] for row in rows.scalars())
 
@@ -119,7 +119,7 @@ async def test_lockout_persists_through_real_session(real_client, committed_user
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
         assert user.locked_until is not None
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
         assert reasons == ["account_locked"] + ["bad_credentials"] * LOCKOUT_THRESHOLD
 
 
@@ -142,7 +142,7 @@ async def test_parallel_wrong_passwords_cannot_slip_past_the_lockout(real_client
     async with AsyncSessionLocal() as session:
         user = await session.get(User, committed_user.id)
         assert user.failed_login_attempts == LOCKOUT_THRESHOLD
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
     assert reasons == ["account_locked"] * (attempts - LOCKOUT_THRESHOLD) + [
         "bad_credentials"
     ] * LOCKOUT_THRESHOLD
@@ -206,7 +206,7 @@ async def test_failed_login_is_audited_even_if_the_counter_cannot_be_saved(
         await fail_login(real_client, committed_user.email, 1)
 
     async with AsyncSessionLocal() as session:
-        reasons = await _login_failed_reasons(session, committed_user.id)
+        reasons = await _audit_reasons(session, committed_user.id)
     assert reasons == ["bad_credentials"]
 
 
@@ -225,12 +225,10 @@ async def test_a_refresh_token_works_once_even_when_used_in_parallel(real_client
 
 async def _login_session(client, email) -> tuple[dict[str, str], str]:
     """Signs in; returns the bearer header and the refresh token."""
-    response = await client.post(
-        "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
-    )
+    bearer = auth_headers_from_tokens(await login(client, email=email))
+    refresh_token = client.cookies["refresh_token"]
     client.cookies.clear()  # each test sends the cookie it means to
-    bearer = {"Authorization": f"Bearer {response.json()['access_token']}"}
-    return bearer, response.cookies["refresh_token"]
+    return bearer, refresh_token
 
 
 async def _refresh(client, refresh_token: str):
@@ -305,12 +303,8 @@ async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_
     assert (await _refresh(real_client, second)).status_code == 401
 
     async with AsyncSessionLocal() as session:
-        rows = await session.execute(
-            select(AuditLog)
-            .where(AuditLog.action == "refresh_rejected", AuditLog.actor_id == committed_user.id)
-            .order_by(AuditLog.created_at)
-        )
-        assert [row.log_metadata["reason"] for row in rows.scalars()] == ["reused", "signed_out"]
+        reasons = await _audit_reasons(session, committed_user.id, "refresh_rejected")
+    assert reasons == ["reused", "signed_out"]
 
 
 async def test_expiry_of_a_stored_refresh_token_is_enforced(real_client, committed_user):
