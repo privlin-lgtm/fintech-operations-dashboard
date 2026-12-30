@@ -11,7 +11,8 @@ import random
 import threading
 import time
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -56,8 +57,8 @@ async def real_client() -> AsyncGenerator[AsyncClient, None]:
     await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def committed_user(real_client) -> AsyncGenerator[User, None]:
+@asynccontextmanager
+async def _committed_user() -> AsyncGenerator[User, None]:
     email = f"lockout-{uuid4().hex[:12]}@example.com"
     async with AsyncSessionLocal() as session:
         role = (
@@ -97,6 +98,18 @@ async def committed_user(real_client) -> AsyncGenerator[User, None]:
         if created_role:
             await session.execute(delete(Role).where(Role.id == role_id))
         await session.commit()
+
+
+@pytest_asyncio.fixture
+async def committed_user(real_client) -> AsyncGenerator[User, None]:
+    async with _committed_user() as user:
+        yield user
+
+
+@pytest_asyncio.fixture
+async def other_user(committed_user) -> AsyncGenerator[User, None]:
+    async with _committed_user() as user:
+        yield user
 
 
 async def _audit_reasons(session, user_id, action: str = "login_failed") -> list[str]:
@@ -321,6 +334,94 @@ async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_
     async with AsyncSessionLocal() as session:
         reasons = await _audit_reasons(session, committed_user.id, "refresh_rejected")
     assert reasons == ["reused", "signed_out"]
+
+
+async def _age_revocations(user_id) -> None:
+    """As if every revoked token had been revoked a minute earlier."""
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == user_id)
+            .values(revoked_at=RefreshToken.revoked_at - timedelta(minutes=1))
+        )
+        await session.commit()
+
+
+async def test_reuse_of_a_refresh_token_ends_its_session(real_client, committed_user):
+    """Whoever holds the replacement, the user or a thief, has to sign in again."""
+    _, first = await _login_session(real_client, committed_user.email)
+    _, phone = await _login_session(real_client, committed_user.email)
+    refreshed = await _refresh(real_client, first)
+    assert (await _refresh(real_client, first)).status_code == 401  # recorded, too soon to act on
+    await _age_revocations(committed_user.id)
+
+    assert (await _refresh(real_client, first)).status_code == 401
+
+    second = refreshed.cookies["refresh_token"]
+    assert (await _refresh(real_client, second)).status_code == 401
+    bearer = auth_headers_from_tokens(refreshed.json())
+    assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 401
+    assert (await _refresh(real_client, phone)).status_code == 200
+
+
+async def test_repeating_a_reuse_does_not_disturb_other_sessions(real_client, committed_user):
+    _, first = await _login_session(real_client, committed_user.email)
+    await _refresh(real_client, first)
+    await _age_revocations(committed_user.id)
+    await _refresh(real_client, first)
+
+    bearer, _ = await _login_session(real_client, committed_user.email)
+    assert (await _refresh(real_client, first)).status_code == 401
+    assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 200
+
+
+async def test_requests_that_overlap_a_refresh_do_not_end_the_session(real_client, committed_user):
+    """Browsers without Web Locks can send the same token from two tabs."""
+    _, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+    assert (await _refresh(real_client, first)).status_code == 401
+    assert (await _refresh(real_client, second)).status_code == 200
+
+
+async def test_sign_in_ends_the_session_whose_cookie_it_replaces(
+    real_client, committed_user, other_user
+):
+    _, replaced = await _login_session(real_client, committed_user.email)
+    cookie = {"Cookie": f"refresh_token={replaced}"}
+
+    await real_client.post(
+        "/api/v1/auth/login",
+        json={"email": other_user.email, "password": "not-the-password"},
+        headers=cookie,
+    )
+    refreshed = await _refresh(real_client, replaced)
+    assert refreshed.status_code == 200  # a failed sign-in replaces nothing
+
+    cookie = {"Cookie": f"refresh_token={refreshed.cookies['refresh_token']}"}
+    signed_in = await real_client.post(
+        "/api/v1/auth/login",
+        json={"email": other_user.email, "password": PASSWORD},
+        headers=cookie,
+    )
+    real_client.cookies.clear()
+    assert signed_in.status_code == 200
+    assert (await _refresh(real_client, refreshed.cookies["refresh_token"])).status_code == 401
+    assert (await _refresh(real_client, signed_in.cookies["refresh_token"])).status_code == 200
+
+
+async def test_sign_out_leaves_another_users_cookie_alone(real_client, committed_user, other_user):
+    """The cookie is theirs once they have signed in from another tab."""
+    bearer, own = await _login_session(real_client, committed_user.email)
+    _, others = await _login_session(real_client, other_user.email)
+
+    signed_out = await _logout(real_client, bearer, others)
+    assert signed_out.status_code == 204
+    assert "set-cookie" not in signed_out.headers
+    assert (await _refresh(real_client, others)).status_code == 200
+    assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 401
+
+    bearer, own = await _login_session(real_client, committed_user.email)
+    assert "refresh_token=" in (await _logout(real_client, bearer, own)).headers["set-cookie"]
 
 
 async def test_expiry_of_a_stored_refresh_token_is_enforced(real_client, committed_user):

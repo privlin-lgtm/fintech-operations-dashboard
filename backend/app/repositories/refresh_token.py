@@ -47,10 +47,10 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         )
         return result.scalar_one()
 
-    async def revoke_session(self, token: RefreshToken) -> None:
-        """Revokes every token of the login this one came from. Call
-        lock_session first."""
-        await self.session.execute(
+    async def revoke_session(self, token: RefreshToken) -> bool:
+        """Revokes every token of the login this one came from; False if none
+        was still active. Call lock_session first."""
+        result = await self.session.execute(
             update(RefreshToken)
             .where(
                 RefreshToken.user_id == token.user_id,
@@ -58,7 +58,9 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
                 RefreshToken.revoked_at.is_(None),
             )
             .values(revoked_at=datetime.now(UTC))
+            .returning(RefreshToken.id)
         )
+        return result.first() is not None
 
     async def revoke_all_for_user(self, user_id: UUID) -> None:
         await self.session.execute(

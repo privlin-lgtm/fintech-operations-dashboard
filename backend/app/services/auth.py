@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from uuid import UUID, uuid4
 
@@ -14,6 +14,7 @@ from app.core.security import (
     verify_password,
     verify_token,
 )
+from app.db.session import commit_before_error
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
 from app.repositories.audit_log import AuditLogRepository
@@ -30,6 +31,10 @@ _LOGIN_REJECTED = (
     "Invalid email or password. After several failed attempts, "
     "sign-in is paused for a few minutes."
 )
+
+# Two tabs may send the same refresh token at about the same time. A second use
+# this soon after the first is refused, but doesn't end the session.
+_OVERLAPPING_REFRESH = timedelta(seconds=10)
 
 
 class AuthService:
@@ -113,8 +118,19 @@ class AuthService:
         await self.user_repo.reset_failed_login(user)
         return user
 
-    async def login(self, credentials: LoginRequest) -> tuple[TokenResponse, str, datetime]:
+    async def login(
+        self, credentials: LoginRequest, replaced_refresh_token: str | None = None
+    ) -> tuple[TokenResponse, str, datetime]:
+        """The new cookie overwrites the browser's current one, so the session
+        that one belonged to ends: nobody could sign out of it any more."""
+        replaced = await self._stored_token(replaced_refresh_token)
+        if replaced is not None:
+            # Before the user's row is locked, the order logout uses, so that
+            # the two can't deadlock.
+            await self.refresh_token_repo.lock_session(replaced)
         user = await self.authenticate(credentials)
+        if replaced is not None:
+            await self.refresh_token_repo.revoke_session(replaced)
         await self.user_repo.update_last_login(user)
         response, refresh_token, expires_at = await self._issue_tokens(user, session_id=uuid4())
         await self.audit_repo.record(
@@ -131,7 +147,7 @@ class AuthService:
         except ValueError as exc:
             raise AuthenticationError(str(exc)) from exc
 
-        stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
+        stored = await self._stored_token(refresh_token)
         if stored is None or stored.is_expired:
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
@@ -140,7 +156,7 @@ class AuthService:
         # can never mint a new pair. The revoke itself decides: a parallel
         # request may have used the token since it was read above.
         if not await self.refresh_token_repo.revoke(stored):
-            await self._record_revoked_token_use(stored)
+            await self._handle_revoked_token_use(stored)
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
         user = await self.user_repo.get_active_by_id(UUID(payload["sub"]))
@@ -149,27 +165,48 @@ class AuthService:
 
         return await self._issue_tokens(user, session_id=stored.session_id)
 
-    async def _record_revoked_token_use(self, token: RefreshToken) -> None:
-        """"reused" can mean a stolen copy (or a response that never reached the
-        browser); "signed_out" is usually a request that was already under way.
-        Once per token and address, so a loop can't flood the audit log."""
-        if await self.audit_repo.has_refresh_rejected(token.id):
-            return
+    async def _handle_revoked_token_use(self, token: RefreshToken) -> None:
+        """A token that was already exchanged for a new one may be a stolen copy,
+        or the new one may be in a thief's hands, so its session ends. Expects
+        the session's lock."""
+        await self.refresh_token_repo.session.refresh(token)
         replaced = await self.refresh_token_repo.was_replaced(token)
-        self.audit_repo.record_security_event(
-            actor_id=token.user_id,
-            action="refresh_rejected",
-            resource_type="refresh_token",
-            resource_id=token.id,
-            metadata={"reason": "reused" if replaced else "signed_out"},
+        overlapped = (
+            token.revoked_at is not None
+            and datetime.now(UTC) - token.revoked_at < _OVERLAPPING_REFRESH
+        )
+        ended = (
+            replaced and not overlapped and await self.refresh_token_repo.revoke_session(token)
         )
 
-    async def logout(self, refresh_token: str | None, actor: User) -> None:
-        if refresh_token:
-            stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
-            if stored is not None and stored.user_id == actor.id:
-                await self.refresh_token_repo.lock_session(stored)
-                await self.refresh_token_repo.revoke_session(stored)
+        # Once per token and address, so a loop can't flood the audit log.
+        if ended or not await self.audit_repo.has_refresh_rejected(token.id):
+            self.audit_repo.record_security_event(
+                actor_id=token.user_id,
+                action="refresh_rejected",
+                resource_type="refresh_token",
+                resource_id=token.id,
+                metadata={
+                    # "signed_out" is usually a request that was already under way.
+                    "reason": "reused" if replaced else "signed_out",
+                    "session_ended": ended,
+                },
+            )
+
+        if ended:
+            user = await self.user_repo.get_by_id(token.user_id)
+            if user is not None:
+                await self.user_repo.bump_token_version(user)
+            await commit_before_error(self.refresh_token_repo.session)
+
+    async def logout(self, refresh_token: str | None, actor: User) -> bool:
+        """False if the refresh token is another user's, who has signed in from
+        another tab since: their session, and the cookie, are not the actor's to end."""
+        stored = await self._stored_token(refresh_token)
+        is_others = stored is not None and stored.user_id != actor.id
+        if stored is not None and not is_others:
+            await self.refresh_token_repo.lock_session(stored)
+            await self.refresh_token_repo.revoke_session(stored)
 
         # Bumping token_version invalidates every access token already issued
         # to this user, not just the one on this request — logout means
@@ -178,6 +215,12 @@ class AuthService:
         await self.audit_repo.record(
             actor_id=actor.id, action="logout", resource_type="user", resource_id=actor.id
         )
+        return not is_others
+
+    async def _stored_token(self, refresh_token: str | None) -> RefreshToken | None:
+        if not refresh_token:
+            return None
+        return await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
 
     async def _issue_tokens(
         self, user: User, *, session_id: UUID
