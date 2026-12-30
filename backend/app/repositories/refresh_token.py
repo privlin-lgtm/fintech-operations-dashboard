@@ -28,9 +28,9 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         return result.scalar_one_or_none() is not None
 
     async def lock_session(self, token: RefreshToken) -> None:
-        """Held until this transaction ends. Refresh and logout both take it:
-        otherwise a logout can't see, and so can't revoke, the replacement
-        token of a refresh that hasn't committed yet."""
+        """Held until this transaction ends. Refresh, logout and a login that
+        replaces the session take it: otherwise the last two can't see, and so
+        can't revoke, the new token of a refresh that hasn't committed yet."""
         await self._advisory_lock(f"session:{token.session_id}")
 
     async def was_replaced(self, token: RefreshToken) -> bool:

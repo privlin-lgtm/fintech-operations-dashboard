@@ -88,7 +88,8 @@ class UserRepository(BaseRepository[User]):
         'tv' claim they carry stops matching on the very next request."""
         # Added in the database, so overlapping logouts can't write the same number.
         user.token_version = User.token_version + 1
-        await self.session.flush()
+        async with self._bounded_lock_waits():
+            await self.session.flush()
         await self.session.refresh(user)
         return user
 

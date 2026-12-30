@@ -254,6 +254,17 @@ async def _refresh(client, refresh_token: str):
     return response
 
 
+async def _login_over(client, email, refresh_token: str, password: str = PASSWORD):
+    """Signs in from a browser that still holds refresh_token."""
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+        headers={"Cookie": f"refresh_token={refresh_token}"},
+    )
+    client.cookies.clear()
+    return response
+
+
 async def _logout(client, bearer: dict[str, str], refresh_token: str):
     return await client.post(
         "/api/v1/auth/logout", headers={**bearer, "Cookie": f"refresh_token={refresh_token}"}
@@ -337,6 +348,17 @@ async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_
     assert reasons == ["reused", "signed_out"]
 
 
+async def _login_failure_reasons_by_email(email: str) -> list[str]:
+    async with AsyncSessionLocal() as session:
+        rows = await session.execute(
+            select(AuditLog.log_metadata).where(
+                AuditLog.action == "login_failed",
+                AuditLog.log_metadata["email"].astext == email,
+            )
+        )
+        return [metadata["reason"] for metadata in rows.scalars()]
+
+
 async def _age_revocations(user_id) -> None:
     """As if every revoked token had been revoked a minute earlier."""
     async with AsyncSessionLocal() as session:
@@ -388,23 +410,15 @@ async def test_sign_in_ends_the_session_whose_cookie_it_replaces(
     real_client, committed_user, other_user
 ):
     _, replaced = await _login_session(real_client, committed_user.email)
-    cookie = {"Cookie": f"refresh_token={replaced}"}
 
-    await real_client.post(
-        "/api/v1/auth/login",
-        json={"email": other_user.email, "password": "not-the-password"},
-        headers=cookie,
-    )
+    failed = await _login_over(real_client, other_user.email, replaced, "not-the-password")
+    assert failed.status_code == 401
     refreshed = await _refresh(real_client, replaced)
     assert refreshed.status_code == 200  # a failed sign-in replaces nothing
 
-    cookie = {"Cookie": f"refresh_token={refreshed.cookies['refresh_token']}"}
-    signed_in = await real_client.post(
-        "/api/v1/auth/login",
-        json={"email": other_user.email, "password": PASSWORD},
-        headers=cookie,
+    signed_in = await _login_over(
+        real_client, other_user.email, refreshed.cookies["refresh_token"]
     )
-    real_client.cookies.clear()
     assert signed_in.status_code == 200
     assert (await _refresh(real_client, refreshed.cookies["refresh_token"])).status_code == 401
     assert (await _refresh(real_client, signed_in.cookies["refresh_token"])).status_code == 200
@@ -414,11 +428,8 @@ async def test_sign_in_ends_the_access_token_of_the_session_it_replaces(
     real_client, committed_user
 ):
     bearer, replaced = await _login_session(real_client, committed_user.email)
-    await real_client.post(
-        "/api/v1/auth/login",
-        json={"email": committed_user.email, "password": PASSWORD},
-        headers={"Cookie": f"refresh_token={replaced}"},
-    )
+    signed_in = await _login_over(real_client, committed_user.email, replaced)
+    assert signed_in.status_code == 200
     assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 401
 
 
@@ -429,11 +440,7 @@ async def test_waits_for_a_session_lock_are_bounded(real_client, committed_user,
     async with AsyncSessionLocal() as holder:
         repo = RefreshTokenRepository(holder)
         await repo.lock_session(await repo.get_by_hash(hash_token(token)))
-        signed_in = real_client.post(
-            "/api/v1/auth/login",
-            json={"email": committed_user.email, "password": PASSWORD},
-            headers={"Cookie": f"refresh_token={token}"},
-        )
+        signed_in = _login_over(real_client, committed_user.email, token)
         responses = await asyncio.wait_for(
             asyncio.gather(
                 signed_in, _refresh(real_client, token), _logout(real_client, bearer, token)
@@ -445,9 +452,37 @@ async def test_waits_for_a_session_lock_are_bounded(real_client, committed_user,
     assert (await _refresh(real_client, token)).status_code == 200
 
 
+async def test_ending_a_session_gives_up_when_its_users_row_stays_locked(
+    real_client, committed_user, other_user, monkeypatch
+):
+    monkeypatch.setattr("app.repositories.base.LOCK_TIMEOUT_MS", 200)
+    bearer, token = await _login_session(real_client, committed_user.email)
+    async with AsyncSessionLocal() as holder:
+        await holder.get(User, committed_user.id, with_for_update=True)
+        signed_out = await _logout(real_client, bearer, token)
+        signed_in = await _login_over(real_client, other_user.email, token)
+    assert [signed_out.status_code, signed_in.status_code] == [409, 401]
+    assert await _login_failure_reasons_by_email(other_user.email) == ["account_busy"]
+    assert (await _refresh(real_client, token)).status_code == 200
+
+
+async def test_sign_ins_that_replace_each_others_sessions_get_an_answer(
+    real_client, committed_user, other_user
+):
+    """Each holds its own user's row and needs the other's, so PostgreSQL
+    cancels one of them."""
+    _, one = await _login_session(real_client, committed_user.email)
+    _, two = await _login_session(real_client, other_user.email)
+    responses = await asyncio.gather(
+        _login_over(real_client, other_user.email, one),
+        _login_over(real_client, committed_user.email, two),
+    )
+    assert sorted(response.status_code for response in responses) == [200, 401]
+
+
 async def test_sign_out_leaves_another_users_cookie_alone(real_client, committed_user, other_user):
     """The cookie is theirs once they have signed in from another tab."""
-    bearer, own = await _login_session(real_client, committed_user.email)
+    bearer, _ = await _login_session(real_client, committed_user.email)
     _, others = await _login_session(real_client, other_user.email)
 
     signed_out = await _logout(real_client, bearer, others)

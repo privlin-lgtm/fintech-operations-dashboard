@@ -14,7 +14,8 @@ from app.db.base import Base
 ModelT = TypeVar("ModelT", bound=Base)
 
 LOCK_TIMEOUT_MS = 5000
-_LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL error code when lock_timeout expires
+# PostgreSQL error codes: lock_timeout expired, and cancelled to break a deadlock.
+_LOCK_NOT_HAD = ("55P03", "40P01")
 
 
 class BaseRepository(Generic[ModelT]):
@@ -34,9 +35,9 @@ class BaseRepository(Generic[ModelT]):
         try:
             yield
         except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+            if getattr(exc.orig, "sqlstate", None) in _LOCK_NOT_HAD:
                 raise ConflictError(
-                    "Another sign-in or sign-out is in progress — try again in a moment"
+                    "Another request is changing this — try again in a moment"
                 ) from exc
             raise
 

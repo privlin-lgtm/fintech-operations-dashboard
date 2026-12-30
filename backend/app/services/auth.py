@@ -72,13 +72,9 @@ class AuthService:
         same and costs one password check, so that a caller can't find out
         which emails are registered. Audit entries carry the real reason, and
         are queued before a failure is counted so they are kept even if saving
-        the count fails."""
+        the count fails. login() turns a ConflictError into the same rejection."""
         email = credentials.email
-        try:
-            user = await self.user_repo.get_for_login(email)
-        except ConflictError as exc:
-            self._record_rejected_login(None, email, "account_busy")
-            raise AuthenticationError(_LOGIN_REJECTED) from exc
+        user = await self.user_repo.get_for_login(email)
 
         if user is not None and user.locked_until and user.locked_until > datetime.now(UTC):
             self._record_rejected_login(user, email, "account_locked")
@@ -124,17 +120,17 @@ class AuthService:
         """The new cookie overwrites the browser's current one, so the session
         that one belonged to ends: nobody could sign out of it any more."""
         replaced = await self._stored_token(replaced_refresh_token)
-        if replaced is not None:
-            # Before the user's row is locked, the order logout uses, so that
-            # the two can't deadlock.
-            try:
+        try:
+            if replaced is not None:
+                # Before the user's row is locked, the order logout uses, so
+                # that the two can't deadlock.
                 await self.refresh_token_repo.lock_session(replaced)
-            except ConflictError as exc:
-                self._record_rejected_login(None, credentials.email, "account_busy")
-                raise AuthenticationError(_LOGIN_REJECTED) from exc
-        user = await self.authenticate(credentials)
-        if replaced is not None:
-            await self._end_session(replaced)
+            user = await self.authenticate(credentials)
+            if replaced is not None:
+                await self._end_session(replaced)
+        except ConflictError as exc:
+            self._record_rejected_login(None, credentials.email, "account_busy")
+            raise AuthenticationError(_LOGIN_REJECTED) from exc
         await self.user_repo.update_last_login(user)
         response, refresh_token, expires_at = await self._issue_tokens(user, session_id=uuid4())
         await self.audit_repo.record(
@@ -175,10 +171,8 @@ class AuthService:
         the session's lock."""
         await self.refresh_token_repo.session.refresh(token)
         replaced = await self.refresh_token_repo.was_replaced(token)
-        overlapped = (
-            token.revoked_at is not None
-            and datetime.now(UTC) - token.revoked_at < _OVERLAPPING_REFRESH
-        )
+        assert token.revoked_at is not None  # why refresh() refused it
+        overlapped = datetime.now(UTC) - token.revoked_at < _OVERLAPPING_REFRESH
         ended = replaced and not overlapped and await self._end_session(token)
         if ended:
             await commit_before_error(self.refresh_token_repo.session)
@@ -213,8 +207,8 @@ class AuthService:
         """False if the refresh token is another user's, who has signed in from
         another tab since: their session, and the cookie, are not the actor's to end."""
         stored = await self._stored_token(refresh_token)
-        is_others = stored is not None and stored.user_id != actor.id
-        if stored is not None and not is_others:
+        cookie_is_actors = stored is None or stored.user_id == actor.id
+        if stored is not None and cookie_is_actors:
             await self.refresh_token_repo.lock_session(stored)
             await self.refresh_token_repo.revoke_session(stored)
 
@@ -225,7 +219,7 @@ class AuthService:
         await self.audit_repo.record(
             actor_id=actor.id, action="logout", resource_type="user", resource_id=actor.id
         )
-        return not is_others
+        return cookie_is_actors
 
     async def _stored_token(self, refresh_token: str | None) -> RefreshToken | None:
         if not refresh_token:
