@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import selectinload
 
@@ -42,11 +42,16 @@ class UserRepository(BaseRepository[User]):
             text(f"SET LOCAL lock_timeout = {int(LOGIN_LOCK_TIMEOUT_MS)}")
         )
         try:
+            # Taken for every email, registered or not: if only real accounts
+            # had to queue, timing parallel logins would reveal them.
+            await self.session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtextextended(email.lower(), 0)))
+            )
             result = await self.session.execute(stmt)
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
                 raise ConflictError(
-                    "Another sign-in to this account is in progress — try again in a moment"
+                    "Timed out waiting for another login to the same email"
                 ) from exc
             raise
         return result.scalar_one_or_none()

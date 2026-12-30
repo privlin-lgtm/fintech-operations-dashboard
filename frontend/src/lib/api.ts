@@ -37,6 +37,8 @@ export function getAccessToken(): string | null {
   return accessToken
 }
 
+const REFRESH_TIMEOUT_MS = 30_000
+
 let refreshPromise: Promise<void> | null = null
 let sessionExpiredHandler: (() => void) | null = null
 
@@ -54,14 +56,28 @@ async function refreshAccessToken(): Promise<void> {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json' },
+    // Other tabs wait for this one (see oneTabAtATime), so it must not hang.
+    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
   })
 
   if (!response.ok) {
-    throw new ApiError('Session expired', response.status)
+    throw new ApiError(
+      response.status === 401 ? 'Session expired' : 'Could not refresh the session',
+      response.status,
+    )
   }
 
   const tokens = (await response.json()) as TokenResponse
   setAccessToken(tokens.access_token)
+}
+
+/**
+ * Tabs share the refresh cookie, and the server accepts each token once. Taking
+ * turns means a second tab sends the cookie the first one just received,
+ * instead of the same one again. Browsers without Web Locks skip the queue.
+ */
+function oneTabAtATime(task: () => Promise<void>): Promise<void> {
+  return navigator.locks ? navigator.locks.request('auth-refresh', task) : task()
 }
 
 /**
@@ -73,7 +89,7 @@ async function refreshAccessToken(): Promise<void> {
  * StrictMode double-invoking an effect that calls this on mount).
  */
 export function ensureFreshToken(): Promise<void> {
-  refreshPromise ??= refreshAccessToken().finally(() => {
+  refreshPromise ??= oneTabAtATime(refreshAccessToken).finally(() => {
     refreshPromise = null
   })
   return refreshPromise
@@ -113,7 +129,13 @@ async function authFetch(path: string, options: RequestOptions, attempt = 0): Pr
   if (attempt === 0) {
     try {
       await ensureFreshToken()
-    } catch {
+    } catch (error) {
+      // Only a 401 means the session is over. After a timeout, a network
+      // error or a 5xx the refresh cookie may still work, so the user stays
+      // signed in and the caller reports the failure.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        throw error
+      }
       setAccessToken(null)
       sessionExpiredHandler?.()
       return response

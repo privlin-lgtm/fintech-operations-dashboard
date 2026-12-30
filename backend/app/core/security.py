@@ -8,6 +8,8 @@ import pyotp
 from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from passlib.exc import PasswordSizeError, PasswordValueError
+from pyotp.exceptions import OTPVerificationError
 
 from app.core.config import get_settings
 
@@ -24,8 +26,19 @@ def hash_password(plain_password: str) -> str:
     return pwd_context.hash(plain_password)
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+# Checked when there is no account, so that a login costs the same either way.
+_NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe(32))
+
+
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
+    """Pass None when no account matched: a hash is still checked, so response
+    time doesn't tell the caller whether the account exists."""
+    try:
+        matches = pwd_context.verify(plain_password, hashed_password or _NO_ACCOUNT_HASH)
+    except (PasswordSizeError, PasswordValueError):
+        # Input bcrypt refuses to hash can't be anyone's password.
+        return False
+    return matches and hashed_password is not None
 
 
 def create_access_token(
@@ -129,8 +142,18 @@ def decrypt_mfa_secret(encrypted_secret: str) -> str:
         raise ValueError("MFA secret could not be decrypted") from exc
 
 
-def verify_mfa_code(secret: str, code: str) -> bool:
-    return pyotp.TOTP(secret).verify(code, valid_window=1)
+def verify_mfa_code(secret: str, code: str, *, last_used_step: int | None = None) -> int | None:
+    """Returns the time step the code belongs to, or None if it is wrong. The
+    previous and next steps are accepted too, to allow for clock drift. Steps
+    up to last_used_step are refused: store the returned step and pass it back
+    next time, so that a code can't be used twice."""
+    try:
+        step = pyotp.TOTP(secret).verify_and_get_timecode(code, valid_window=1)
+    except OTPVerificationError:
+        return None
+    if last_used_step is not None and step <= last_used_step:
+        return None
+    return step
 
 
 def generate_opaque_token() -> str:

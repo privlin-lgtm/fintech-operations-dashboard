@@ -8,7 +8,12 @@ export type AuthContextValue = {
   isAuthenticated: boolean
   isLoading: boolean
   login: (credentials: LoginCredentials) => Promise<void>
+  /** Resolves either way; check logoutFailed. */
   logout: () => Promise<void>
+  /** Not part of isLoading, which replaces the page: the user may yet stay on it. */
+  isLoggingOut: boolean
+  /** The server didn't confirm the last sign-out, so the session is still alive. */
+  logoutFailed: boolean
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

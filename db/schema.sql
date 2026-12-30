@@ -54,6 +54,7 @@ create table users (
     hashed_password  text not null,
     mfa_enabled      boolean not null default false,
     mfa_secret       text,   -- Fernet-encrypted base32 TOTP secret; null until the user enrolls
+    mfa_last_used_step bigint,   -- time step of the last accepted TOTP code; each code works once
     token_version    bigint not null default 0,   -- bumped to invalidate outstanding access tokens
     status           text not null default 'active',
     failed_login_attempts bigint not null default 0,  -- reset on success; drives exponential lockout backoff

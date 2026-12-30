@@ -6,7 +6,7 @@ A full-stack internal platform for a fintech's support, fraud, and compliance de
 |---|---|
 | **Automated tests** | 220, gating every push |
 | **RBAC roles** | 5, enforced at 2 layers |
-| **Schema migrations** | 9, all reversible |
+| **Schema migrations** | 10, all reversible |
 | **CI jobs** | 4, across 2 workflows |
 | **Stack** | FastAPI (async) · SQLAlchemy 2.0 · PostgreSQL · Alembic · React 19 · TypeScript · TanStack Query · Tailwind CSS v4 · Playwright · GitHub Actions |
 
