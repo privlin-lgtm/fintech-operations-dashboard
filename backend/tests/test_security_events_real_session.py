@@ -28,6 +28,7 @@ from app.models.audit_log import AuditLog
 from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
+from app.repositories.user import UserRepository
 from app.services.auth import AuthService
 from tests.helpers import DEFAULT_PASSWORD as PASSWORD
 from tests.helpers import LOCKOUT_THRESHOLD, auth_headers_from_tokens, fail_login, login
@@ -289,6 +290,21 @@ async def test_logout_leaves_other_sessions_of_the_user_alone(real_client, commi
 
     assert (await _refresh(real_client, laptop)).status_code == 401
     assert (await _refresh(real_client, phone)).status_code == 200
+
+
+async def test_overlapping_logouts_each_end_the_access_tokens_issued_before(
+    real_client, committed_user
+):
+    """Both requests loaded the user before either had saved. A sign-in between
+    them would otherwise get a token that the second logout doesn't end."""
+    async with AsyncSessionLocal() as first, AsyncSessionLocal() as second:
+        user_in_first = await first.get(User, committed_user.id)
+        user_in_second = await second.get(User, committed_user.id)
+        before = user_in_first.token_version
+        for session, user in ((first, user_in_first), (second, user_in_second)):
+            await UserRepository(session).bump_token_version(user)
+            await session.commit()
+        assert user_in_second.token_version == before + 2
 
 
 async def test_use_of_a_revoked_refresh_token_is_audited(real_client, committed_user):
