@@ -127,10 +127,14 @@ class AuthService:
         if replaced is not None:
             # Before the user's row is locked, the order logout uses, so that
             # the two can't deadlock.
-            await self.refresh_token_repo.lock_session(replaced)
+            try:
+                await self.refresh_token_repo.lock_session(replaced)
+            except ConflictError as exc:
+                self._record_rejected_login(None, credentials.email, "account_busy")
+                raise AuthenticationError(_LOGIN_REJECTED) from exc
         user = await self.authenticate(credentials)
         if replaced is not None:
-            await self.refresh_token_repo.revoke_session(replaced)
+            await self._end_session(replaced)
         await self.user_repo.update_last_login(user)
         response, refresh_token, expires_at = await self._issue_tokens(user, session_id=uuid4())
         await self.audit_repo.record(
@@ -175,9 +179,9 @@ class AuthService:
             token.revoked_at is not None
             and datetime.now(UTC) - token.revoked_at < _OVERLAPPING_REFRESH
         )
-        ended = (
-            replaced and not overlapped and await self.refresh_token_repo.revoke_session(token)
-        )
+        ended = replaced and not overlapped and await self._end_session(token)
+        if ended:
+            await commit_before_error(self.refresh_token_repo.session)
 
         # Once per token and address, so a loop can't flood the audit log.
         if ended or not await self.audit_repo.has_refresh_rejected(token.id):
@@ -193,11 +197,17 @@ class AuthService:
                 },
             )
 
-        if ended:
-            user = await self.user_repo.get_by_id(token.user_id)
-            if user is not None:
-                await self.user_repo.bump_token_version(user)
-            await commit_before_error(self.refresh_token_repo.session)
+    async def _end_session(self, token: RefreshToken) -> bool:
+        """Ends the session the token came from; False if it was already over.
+        Access tokens aren't tied to a session, so all of the user's stop
+        working; their other sessions get new ones by refreshing. Expects the
+        session's lock."""
+        if not await self.refresh_token_repo.revoke_session(token):
+            return False
+        user = await self.user_repo.get_by_id(token.user_id)
+        if user is not None:
+            await self.user_repo.bump_token_version(user)
+        return True
 
     async def logout(self, refresh_token: str | None, actor: User) -> bool:
         """False if the refresh token is another user's, who has signed in from

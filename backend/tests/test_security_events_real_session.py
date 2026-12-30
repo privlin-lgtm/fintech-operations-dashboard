@@ -22,13 +22,14 @@ from sqlalchemy import delete, or_, select, update
 
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
-from app.core.security import hash_password
+from app.core.security import hash_password, hash_token
 from app.db.session import AsyncSessionLocal, engine
 from app.main import create_app
 from app.models.audit_log import AuditLog
 from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
+from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
 from tests.helpers import DEFAULT_PASSWORD as PASSWORD
@@ -166,7 +167,7 @@ async def test_login_gives_up_when_the_account_row_stays_locked(
     real_client, committed_user, monkeypatch
 ):
     """A waiting login holds a pooled connection, so the wait must be bounded."""
-    monkeypatch.setattr("app.repositories.user.LOGIN_LOCK_TIMEOUT_MS", 200)
+    monkeypatch.setattr("app.repositories.base.LOCK_TIMEOUT_MS", 200)
     async with AsyncSessionLocal() as holder:
         await holder.get(User, committed_user.id, with_for_update=True)
         response = await asyncio.wait_for(
@@ -407,6 +408,41 @@ async def test_sign_in_ends_the_session_whose_cookie_it_replaces(
     assert signed_in.status_code == 200
     assert (await _refresh(real_client, refreshed.cookies["refresh_token"])).status_code == 401
     assert (await _refresh(real_client, signed_in.cookies["refresh_token"])).status_code == 200
+
+
+async def test_sign_in_ends_the_access_token_of_the_session_it_replaces(
+    real_client, committed_user
+):
+    bearer, replaced = await _login_session(real_client, committed_user.email)
+    await real_client.post(
+        "/api/v1/auth/login",
+        json={"email": committed_user.email, "password": PASSWORD},
+        headers={"Cookie": f"refresh_token={replaced}"},
+    )
+    assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 401
+
+
+async def test_waits_for_a_session_lock_are_bounded(real_client, committed_user, monkeypatch):
+    """Each waiting request holds a pooled connection."""
+    monkeypatch.setattr("app.repositories.base.LOCK_TIMEOUT_MS", 200)
+    bearer, token = await _login_session(real_client, committed_user.email)
+    async with AsyncSessionLocal() as holder:
+        repo = RefreshTokenRepository(holder)
+        await repo.lock_session(await repo.get_by_hash(hash_token(token)))
+        signed_in = real_client.post(
+            "/api/v1/auth/login",
+            json={"email": committed_user.email, "password": PASSWORD},
+            headers={"Cookie": f"refresh_token={token}"},
+        )
+        responses = await asyncio.wait_for(
+            asyncio.gather(
+                signed_in, _refresh(real_client, token), _logout(real_client, bearer, token)
+            ),
+            timeout=5,
+        )
+    # Not a 401 for the last two: the browser would take the session as over.
+    assert [response.status_code for response in responses] == [401, 409, 409]
+    assert (await _refresh(real_client, token)).status_code == 200
 
 
 async def test_sign_out_leaves_another_users_cookie_alone(real_client, committed_user, other_user):

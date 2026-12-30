@@ -1,21 +1,16 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import Integer, cast, func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import Integer, cast, func, select
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
-from app.core.exceptions import ConflictError
 from app.db.session import commit_before_error
 from app.models.role import Role
 from app.models.user import User
 from app.repositories.base import BaseRepository
 
 settings = get_settings()
-
-LOGIN_LOCK_TIMEOUT_MS = 5000
-_LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL error code when lock_timeout expires
 
 
 class UserRepository(BaseRepository[User]):
@@ -28,30 +23,18 @@ class UserRepository(BaseRepository[User]):
         raised it, and every one gets its password checked.
 
         key_share: other transactions can still insert rows that reference
-        the user (audit entries, refresh tokens) while the lock is held.
-
-        The wait is bounded because a waiting login keeps its pooled
-        connection: a row lock that never clears must not drain the pool."""
+        the user (audit entries, refresh tokens) while the lock is held."""
         stmt = (
             self._base_query()
             .options(selectinload(User.role))
             .where(User.email == email)
             .with_for_update(of=User, key_share=True)
         )
-        await self.session.execute(
-            text(f"SET LOCAL lock_timeout = {int(LOGIN_LOCK_TIMEOUT_MS)}")
-        )
-        try:
-            # Taken for every email, registered or not: if only real accounts
-            # had to queue, timing parallel logins would reveal them.
-            await self._advisory_lock(f"login:{email.lower()}")
+        # Taken for every email, registered or not: if only real accounts had
+        # to queue, timing parallel logins would reveal them.
+        await self._advisory_lock(f"login:{email.lower()}")
+        async with self._bounded_lock_waits():
             result = await self.session.execute(stmt)
-        except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
-                raise ConflictError(
-                    "Timed out waiting for another login to the same email"
-                ) from exc
-            raise
         return result.scalar_one_or_none()
 
     async def highest_password_rounds(self) -> int:
