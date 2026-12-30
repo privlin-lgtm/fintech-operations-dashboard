@@ -348,6 +348,7 @@ create index ix_audit_logs_created_at on audit_logs (created_at);
 create table refresh_tokens (
     id           uuid primary key default gen_random_uuid(),
     user_id      uuid not null references users(id) on delete cascade,
+    session_id   uuid not null default gen_random_uuid(),   -- shared by a login's token and all its replacements
     token_hash   text not null,   -- sha256 of the token; the raw value is never stored
     expires_at   timestamptz not null,
     revoked_at   timestamptz,

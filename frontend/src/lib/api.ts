@@ -37,6 +37,16 @@ export function getAccessToken(): string | null {
   return accessToken
 }
 
+/** The user id inside an access token, or null if it can't be read. */
+function tokenUserId(token: string | null): string | null {
+  try {
+    const payload = (token ?? '').split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    return (JSON.parse(atob(payload)) as { sub?: string }).sub ?? null
+  } catch {
+    return null
+  }
+}
+
 const REFRESH_TIMEOUT_MS = 30_000
 
 let refreshPromise: Promise<void> | null = null
@@ -68,6 +78,11 @@ async function refreshAccessToken(): Promise<void> {
   }
 
   const tokens = (await response.json()) as TokenResponse
+  // Tabs share the refresh cookie. If someone else has signed in from another
+  // tab, it is now theirs, and this tab must not carry on as them.
+  if (accessToken && tokenUserId(tokens.access_token) !== tokenUserId(accessToken)) {
+    throw new ApiError('Another user signed in', 401)
+  }
   setAccessToken(tokens.access_token)
 }
 
@@ -120,9 +135,20 @@ async function rawFetch(path: string, options: RequestOptions): Promise<Response
 }
 
 async function authFetch(path: string, options: RequestOptions, attempt = 0): Promise<Response> {
+  const sentToken = accessToken
   const response = await rawFetch(path, options)
 
   if (response.status !== 401 || options.skipAuth) {
+    return response
+  }
+
+  // True once the session this request belonged to has ended and, perhaps,
+  // someone else has signed in here. Then the request must not be repeated as
+  // them, and their session is left alone.
+  const isFromEarlierSession = () =>
+    sentToken !== null && tokenUserId(sentToken) !== tokenUserId(accessToken)
+
+  if (isFromEarlierSession()) {
     return response
   }
 
@@ -136,8 +162,13 @@ async function authFetch(path: string, options: RequestOptions, attempt = 0): Pr
       if (!(error instanceof ApiError && error.status === 401)) {
         throw error
       }
-      setAccessToken(null)
-      sessionExpiredHandler?.()
+      if (!isFromEarlierSession()) {
+        setAccessToken(null)
+        sessionExpiredHandler?.()
+      }
+      return response
+    }
+    if (isFromEarlierSession()) {
       return response
     }
     return authFetch(path, options, attempt + 1)

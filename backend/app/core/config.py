@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:5173"]
 
     # Security
+    # For new hashes. A login costs as much as the slowest stored hash, so
+    # lowering this speeds logins up only once those passwords are hashed again.
     bcrypt_rounds: int = 12
     # Fernet key protecting mfa_secret at rest — separate from jwt_secret_key
     # so rotating one doesn't force rotating the other.

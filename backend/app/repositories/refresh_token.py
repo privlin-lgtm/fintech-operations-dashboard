@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 
 from app.models.refresh_token import RefreshToken
 from app.repositories.base import BaseRepository
@@ -26,6 +26,27 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
             .returning(RefreshToken.id)
         )
         return result.scalar_one_or_none() is not None
+
+    async def lock_session(self, token: RefreshToken) -> None:
+        """Held until this transaction ends. Refresh and logout both take it:
+        otherwise a logout can't see, and so can't revoke, the replacement
+        token of a refresh that hasn't committed yet."""
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(str(token.session_id), 0)))
+        )
+
+    async def revoke_session(self, token: RefreshToken) -> None:
+        """Revokes every token of the login this one came from. Call
+        lock_session first."""
+        await self.session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == token.user_id,
+                RefreshToken.session_id == token.session_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC))
+        )
 
     async def revoke_all_for_user(self, user_id: UUID) -> None:
         await self.session.execute(

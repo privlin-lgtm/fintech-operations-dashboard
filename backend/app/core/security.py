@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from passlib.exc import PasswordSizeError, PasswordValueError
+from passlib.hash import bcrypt
 from pyotp.exceptions import OTPVerificationError
 
 from app.core.config import get_settings
@@ -26,19 +27,36 @@ def hash_password(plain_password: str) -> str:
     return pwd_context.hash(plain_password)
 
 
-# Checked when there is no account, so that a login costs the same either way.
-_NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe(32))
+def _spend_check(plain_password: str, rounds: int) -> None:
+    """The work of checking a password against a hash with this many rounds.
+    The hash is a well-formed placeholder that belongs to nobody."""
+    pwd_context.verify(plain_password, f"$2b${rounds:02d}${'.' * 53}")
 
 
-def verify_password(plain_password: str, hashed_password: str | None) -> bool:
-    """Pass None when no account matched: a hash is still checked, so response
-    time doesn't tell the caller whether the account exists."""
+def verify_password(
+    plain_password: str, hashed_password: str | None, *, rounds: int | None = None
+) -> bool:
+    """Always does the work of one check at `rounds` (default: the BCRYPT_ROUNDS
+    setting), so response time tells the caller nothing about the account. Pass
+    None when no account matched.
+
+    A hash keeps the rounds it was made with. One with fewer is topped up:
+    each round doubles the work, so a check at n rounds plus one each at n,
+    n+1, ... m-1 equals one at m. One with more can't be made cheaper, so
+    `rounds` must be at least the highest in use."""
+    if rounds is None:
+        rounds = settings.bcrypt_rounds
     try:
-        matches = pwd_context.verify(plain_password, hashed_password or _NO_ACCOUNT_HASH)
+        if hashed_password is None:
+            _spend_check(plain_password, rounds)
+            return False
+        matches = pwd_context.verify(plain_password, hashed_password)
+        for step in range(bcrypt.from_string(hashed_password).rounds, rounds):
+            _spend_check(plain_password, step)
     except (PasswordSizeError, PasswordValueError):
         # Input bcrypt refuses to hash can't be anyone's password.
         return False
-    return matches and hashed_password is not None
+    return matches
 
 
 def create_access_token(

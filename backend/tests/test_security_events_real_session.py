@@ -27,6 +27,7 @@ from app.models.audit_log import AuditLog
 from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
+from app.services.auth import AuthService
 from tests.helpers import DEFAULT_PASSWORD as PASSWORD
 from tests.helpers import LOCKOUT_THRESHOLD, fail_login
 
@@ -171,7 +172,7 @@ async def test_parallel_logins_queue_for_unknown_emails_too(real_client, monkeyp
     in_progress = most_at_once = 0
     counter = threading.Lock()
 
-    def slow_verify(plain, hashed):
+    def slow_verify(plain, hashed, **kwargs):
         nonlocal in_progress, most_at_once
         with counter:
             in_progress += 1
@@ -219,6 +220,76 @@ async def test_a_refresh_token_works_once_even_when_used_in_parallel(real_client
         *(real_client.post("/api/v1/auth/refresh", headers=cookie) for _ in range(5))
     )
     assert sorted(response.status_code for response in responses) == [200] + [401] * 4
+
+
+async def _login_session(client, email) -> tuple[dict[str, str], str]:
+    """Signs in; returns the bearer header and the refresh token."""
+    response = await client.post(
+        "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
+    )
+    client.cookies.clear()  # each test sends the cookie it means to
+    bearer = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    return bearer, response.cookies["refresh_token"]
+
+
+async def _refresh(client, refresh_token: str):
+    response = await client.post(
+        "/api/v1/auth/refresh", headers={"Cookie": f"refresh_token={refresh_token}"}
+    )
+    client.cookies.clear()
+    return response
+
+
+async def _logout(client, bearer: dict[str, str], refresh_token: str):
+    return await client.post(
+        "/api/v1/auth/logout", headers={**bearer, "Cookie": f"refresh_token={refresh_token}"}
+    )
+
+
+async def test_logout_ends_a_session_that_was_refreshed_meanwhile(real_client, committed_user):
+    """The logout request left the browser before the refresh's new cookie arrived."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+
+    assert (await _logout(real_client, bearer, first)).status_code == 204
+
+    assert (await _refresh(real_client, second)).status_code == 401
+
+
+async def test_logout_waits_for_a_refresh_in_progress(real_client, committed_user, monkeypatch):
+    """The replacement token isn't visible to logout until the refresh commits."""
+    bearer, first = await _login_session(real_client, committed_user.email)
+    old_token_used, finish_refresh = asyncio.Event(), asyncio.Event()
+    issue_tokens = AuthService._issue_tokens
+
+    async def paused_issue_tokens(self, *args, **kwargs):
+        issued = await issue_tokens(self, *args, **kwargs)
+        old_token_used.set()
+        await finish_refresh.wait()
+        return issued
+
+    monkeypatch.setattr(AuthService, "_issue_tokens", paused_issue_tokens)
+    refresh = asyncio.create_task(_refresh(real_client, first))
+    await asyncio.wait_for(old_token_used.wait(), timeout=5)
+    logout = asyncio.create_task(_logout(real_client, bearer, first))
+    await asyncio.sleep(0.3)  # long enough for logout to reach the database
+    finish_refresh.set()
+    refreshed, logged_out = await asyncio.gather(refresh, logout)
+    monkeypatch.undo()
+
+    assert (refreshed.status_code, logged_out.status_code) == (200, 204)
+    second = refreshed.cookies["refresh_token"]
+    assert (await _refresh(real_client, second)).status_code == 401
+
+
+async def test_logout_leaves_other_sessions_of_the_user_alone(real_client, committed_user):
+    bearer, laptop = await _login_session(real_client, committed_user.email)
+    _, phone = await _login_session(real_client, committed_user.email)
+
+    assert (await _logout(real_client, bearer, laptop)).status_code == 204
+
+    assert (await _refresh(real_client, laptop)).status_code == 401
+    assert (await _refresh(real_client, phone)).status_code == 200
 
 
 async def test_access_denied_persists_through_real_session(real_client):

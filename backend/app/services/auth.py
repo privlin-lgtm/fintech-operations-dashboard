@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
-from uuid import UUID
+from functools import partial
+from uuid import UUID, uuid4
 
 import anyio.to_thread
 
@@ -54,8 +55,11 @@ class AuthService:
     async def _check_password(self, password: str, user: User | None) -> bool:
         """In a worker thread: hashing is slow on purpose, and on the event
         loop it would stall every other request."""
+        rounds = await self.user_repo.highest_password_rounds()
         return await anyio.to_thread.run_sync(
-            verify_password, password, user.hashed_password if user else None
+            partial(
+                verify_password, password, user.hashed_password if user else None, rounds=rounds
+            )
         )
 
     async def authenticate(self, credentials: LoginRequest) -> User:
@@ -112,7 +116,7 @@ class AuthService:
     async def login(self, credentials: LoginRequest) -> tuple[TokenResponse, str, datetime]:
         user = await self.authenticate(credentials)
         await self.user_repo.update_last_login(user)
-        response, refresh_token, expires_at = await self._issue_tokens(user)
+        response, refresh_token, expires_at = await self._issue_tokens(user, session_id=uuid4())
         await self.audit_repo.record(
             actor_id=user.id, action="login", resource_type="user", resource_id=user.id
         )
@@ -128,27 +132,34 @@ class AuthService:
             raise AuthenticationError(str(exc)) from exc
 
         stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
-        if stored is None or not stored.is_active:
+        if stored is None:
+            raise AuthenticationError("Refresh token has been revoked or has expired")
+
+        await self.refresh_token_repo.lock_session(stored)
+        # Rotate: this refresh token is single-use, so a stolen and replayed one
+        # can never mint a new pair. The revoke itself decides: a parallel
+        # request may have used the token since it was read above.
+        if not await self.refresh_token_repo.revoke(stored):
+            self.audit_repo.record_security_event(
+                actor_id=stored.user_id,
+                action="refresh_token_reused",
+                resource_type="user",
+                resource_id=stored.user_id,
+            )
             raise AuthenticationError("Refresh token has been revoked or has expired")
 
         user = await self.user_repo.get_active_by_id(UUID(payload["sub"]))
         if user is None:
             raise AuthenticationError("User not found or inactive")
 
-        # Rotate: this refresh token is single-use. A reused (already-revoked)
-        # token can never mint a new pair, which is what makes a stolen-and-
-        # replayed refresh token detectable rather than silently working.
-        # The revoke itself decides: a parallel request may have used the token
-        # since it was read above.
-        if not await self.refresh_token_repo.revoke(stored):
-            raise AuthenticationError("Refresh token has been revoked or has expired")
-        return await self._issue_tokens(user)
+        return await self._issue_tokens(user, session_id=stored.session_id)
 
     async def logout(self, refresh_token: str | None, actor: User) -> None:
         if refresh_token:
             stored = await self.refresh_token_repo.get_by_hash(hash_token(refresh_token))
             if stored is not None and stored.user_id == actor.id:
-                await self.refresh_token_repo.revoke(stored)
+                await self.refresh_token_repo.lock_session(stored)
+                await self.refresh_token_repo.revoke_session(stored)
 
         # Bumping token_version invalidates every access token already issued
         # to this user, not just the one on this request — logout means
@@ -158,13 +169,16 @@ class AuthService:
             actor_id=actor.id, action="logout", resource_type="user", resource_id=actor.id
         )
 
-    async def _issue_tokens(self, user: User) -> tuple[TokenResponse, str, datetime]:
+    async def _issue_tokens(
+        self, user: User, *, session_id: UUID
+    ) -> tuple[TokenResponse, str, datetime]:
         claims = {"role": user.role.name, "tv": user.token_version}
         access_token = create_access_token(user.id, extra_claims=claims)
         refresh_token, _jti, expires_at = create_refresh_token(user.id)
         await self.refresh_token_repo.add(
             RefreshToken(
                 user_id=user.id,
+                session_id=session_id,
                 token_hash=hash_token(refresh_token),
                 expires_at=expires_at,
             )

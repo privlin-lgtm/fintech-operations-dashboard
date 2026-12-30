@@ -7,8 +7,10 @@ from datetime import UTC, datetime, timedelta
 
 import pyotp
 import pytest
+from passlib.hash import bcrypt
 from sqlalchemy import select
 
+from app.core import security
 from app.core.rate_limit import limiter
 from app.core.security import verify_password
 from app.models.audit_log import AuditLog
@@ -238,9 +240,9 @@ async def test_every_rejected_login_costs_one_password_check(client, make_user, 
     response time which emails are registered."""
     check_threads = []
 
-    def recording_verify(plain, hashed):
+    def recording_verify(plain, hashed, **kwargs):
         check_threads.append(threading.get_ident())
-        return verify_password(plain, hashed)
+        return verify_password(plain, hashed, **kwargs)
 
     monkeypatch.setattr("app.services.auth.verify_password", recording_verify)
     await make_user(email="ava@example.com")
@@ -300,3 +302,46 @@ async def test_mfa_code_works_only_once(client, make_user, db_session):
     rows = await _audit_rows(db_session, "login_failed")
     assert [r.log_metadata["reason"] for r in rows] == ["bad_mfa_code"] * 2
     assert user.id == rows[0].actor_id
+
+
+@pytest.mark.parametrize("cost_change", [-1, 1])
+async def test_login_costs_the_same_after_bcrypt_rounds_changes(
+    client, make_user, monkeypatch, cost_change
+):
+    """Stored hashes keep the cost they were made with. A login must take the
+    same work for them as for an unknown email, whichever way the setting moved."""
+    old_cost = security.settings.bcrypt_rounds + cost_change
+    user = await make_user(email="ava@example.com")
+    user.hashed_password = bcrypt.using(rounds=old_cost).hash(DEFAULT_PASSWORD)
+    await make_user(email="new@example.com")
+
+    work = 0
+    real_verify = security.pwd_context.verify
+
+    def measured_verify(secret, hashed):
+        nonlocal work
+        work += 2 ** bcrypt.from_string(hashed).rounds
+        return real_verify(secret, hashed)
+
+    monkeypatch.setattr(security.pwd_context, "verify", measured_verify)
+
+    work_by_email = {}
+    for email in ("ava@example.com", "new@example.com", "nobody@example.com"):
+        work = 0
+        await _fail_login(client, email, 1)
+        work_by_email[email] = work
+    assert len(set(work_by_email.values())) == 1, work_by_email
+
+
+async def test_reuse_of_a_refresh_token_is_audited(client, make_user, db_session):
+    user = await make_user(email="ava@example.com")
+    await _login(client, "ava@example.com")
+    used = client.cookies.get("refresh_token")
+    assert (await client.post("/api/v1/auth/refresh")).status_code == 200
+    assert await _audit_rows(db_session, "refresh_token_reused") == []
+
+    client.cookies.set("refresh_token", used, path="/api/v1/auth")
+    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+
+    rows = await _audit_rows(db_session, "refresh_token_reused")
+    assert [(r.actor_id, r.resource_id) for r in rows] == [(user.id, user.id)]

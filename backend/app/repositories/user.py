@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import Integer, cast, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import selectinload
 
@@ -55,6 +55,16 @@ class UserRepository(BaseRepository[User]):
                 ) from exc
             raise
         return result.scalar_one_or_none()
+
+    async def highest_password_rounds(self) -> int:
+        """The most bcrypt rounds of any stored password: the setting, or more
+        if it was lowered since a password was hashed."""
+        # "$2b$12$..." has 12 rounds; anything that isn't a bcrypt hash gives null.
+        rounds = func.substring(User.hashed_password, r"^\$2[a-z]?\$(\d\d)\$")
+        result = await self.session.execute(
+            select(func.max(cast(rounds, Integer))).where(User.deleted_at.is_(None))
+        )
+        return max(result.scalar_one() or 0, settings.bcrypt_rounds)
 
     async def get_active_by_id(self, user_id: UUID) -> User | None:
         stmt = (
