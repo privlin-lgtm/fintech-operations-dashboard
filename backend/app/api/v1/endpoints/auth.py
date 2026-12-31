@@ -31,12 +31,14 @@ def _set_refresh_cookie(response: Response, token: str, expires_at: datetime) ->
 @router.post("/login", response_model=TokenResponse, status_code=status.HTTP_200_OK)
 @limiter.limit(settings.login_rate_limit)
 async def login(
-    request: Request,  # required by @limiter.limit, which reads it from kwargs
+    request: Request,  # also required by @limiter.limit, which reads it from kwargs
     credentials: LoginRequest,
     response: Response,
     auth_service: AuthServiceDep,
 ) -> TokenResponse:
-    tokens, refresh_token, expires_at = await auth_service.login(credentials)
+    tokens, refresh_token, expires_at = await auth_service.login(
+        credentials, request.cookies.get(settings.refresh_cookie_name)
+    )
     _set_refresh_cookie(response, refresh_token, expires_at)
     return tokens
 
@@ -61,8 +63,8 @@ async def logout(
     auth_service: AuthServiceDep,
 ) -> None:
     existing = request.cookies.get(settings.refresh_cookie_name)
-    await auth_service.logout(existing, current_user)
-    response.delete_cookie(key=settings.refresh_cookie_name, path=settings.refresh_cookie_path)
+    if await auth_service.logout(existing, current_user):
+        response.delete_cookie(key=settings.refresh_cookie_name, path=settings.refresh_cookie_path)
 
 
 @router.get("/me", response_model=UserRead)

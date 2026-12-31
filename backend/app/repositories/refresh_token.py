@@ -28,9 +28,9 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         return result.scalar_one_or_none() is not None
 
     async def lock_session(self, token: RefreshToken) -> None:
-        """Held until this transaction ends. Refresh and logout both take it:
-        otherwise a logout can't see, and so can't revoke, the replacement
-        token of a refresh that hasn't committed yet."""
+        """Held until this transaction ends. Refresh, logout and a login that
+        replaces the session take it: otherwise the last two can't see, and so
+        can't revoke, the new token of a refresh that hasn't committed yet."""
         await self._advisory_lock(f"session:{token.session_id}")
 
     async def was_replaced(self, token: RefreshToken) -> bool:
@@ -47,10 +47,10 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         )
         return result.scalar_one()
 
-    async def revoke_session(self, token: RefreshToken) -> None:
-        """Revokes every token of the login this one came from. Call
-        lock_session first."""
-        await self.session.execute(
+    async def revoke_session(self, token: RefreshToken) -> bool:
+        """Revokes every token of the login this one came from; False if none
+        was still active. Call lock_session first."""
+        result = await self.session.execute(
             update(RefreshToken)
             .where(
                 RefreshToken.user_id == token.user_id,
@@ -58,7 +58,9 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
                 RefreshToken.revoked_at.is_(None),
             )
             .values(revoked_at=datetime.now(UTC))
+            .returning(RefreshToken.id)
         )
+        return result.first() is not None
 
     async def revoke_all_for_user(self, user_id: UUID) -> None:
         await self.session.execute(
