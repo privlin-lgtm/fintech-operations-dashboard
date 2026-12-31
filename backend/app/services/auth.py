@@ -1,3 +1,4 @@
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from uuid import UUID, uuid4
@@ -126,8 +127,13 @@ class AuthService:
                 # that the two can't deadlock.
                 await self.refresh_token_repo.lock_session(replaced)
             user = await self.authenticate(credentials)
-            if replaced is not None:
-                await self._end_session(replaced)
+            if replaced is not None and await self._end_session(replaced):
+                await self.audit_repo.record(
+                    actor_id=user.id,
+                    action="session_replaced",
+                    resource_type="user",
+                    resource_id=replaced.user_id,
+                )
         except ConflictError as exc:
             self._record_rejected_login(None, credentials.email, "account_busy")
             raise AuthenticationError(_LOGIN_REJECTED) from exc
@@ -173,17 +179,23 @@ class AuthService:
         replaced = await self.refresh_token_repo.was_replaced(token)
         assert token.revoked_at is not None  # why refresh() refused it
         overlapped = datetime.now(UTC) - token.revoked_at < _OVERLAPPING_REFRESH
-        ended = replaced and not overlapped and await self._end_session(token)
+        # Recorded once per token and address, so a loop can't flood the audit log.
+        user_id, token_id = token.user_id, token.id  # unloaded if ending the session fails
+        recorded = await self.audit_repo.has_refresh_rejected(token_id)
+        ended = False
+        if replaced and not overlapped:
+            # If the user's row is busy, still record the use; the next one tries again.
+            with suppress(ConflictError):
+                ended = await self._end_session(token)
         if ended:
             await commit_before_error(self.refresh_token_repo.session)
 
-        # Once per token and address, so a loop can't flood the audit log.
-        if ended or not await self.audit_repo.has_refresh_rejected(token.id):
+        if ended or not recorded:
             self.audit_repo.record_security_event(
-                actor_id=token.user_id,
+                actor_id=user_id,
                 action="refresh_rejected",
                 resource_type="refresh_token",
-                resource_id=token.id,
+                resource_id=token_id,
                 metadata={
                     # "signed_out" is usually a request that was already under way.
                     "reason": "reused" if replaced else "signed_out",
@@ -204,13 +216,14 @@ class AuthService:
         return True
 
     async def logout(self, refresh_token: str | None, actor: User) -> bool:
-        """False if the refresh token is another user's, who has signed in from
-        another tab since: their session, and the cookie, are not the actor's to end."""
+        """False if the browser's cookie must be kept, because it is, or by now
+        may be, that of someone who signed in from another tab: the refresh token
+        is another user's, or its session was already over."""
         stored = await self._stored_token(refresh_token)
-        cookie_is_actors = stored is None or stored.user_id == actor.id
-        if stored is not None and cookie_is_actors:
+        delete_cookie = stored is None
+        if stored is not None and stored.user_id == actor.id:
             await self.refresh_token_repo.lock_session(stored)
-            await self.refresh_token_repo.revoke_session(stored)
+            delete_cookie = await self.refresh_token_repo.revoke_session(stored)
 
         # Bumping token_version invalidates every access token already issued
         # to this user, not just the one on this request — logout means
@@ -219,7 +232,7 @@ class AuthService:
         await self.audit_repo.record(
             actor_id=actor.id, action="logout", resource_type="user", resource_id=actor.id
         )
-        return cookie_is_actors
+        return delete_cookie
 
     async def _stored_token(self, refresh_token: str | None) -> RefreshToken | None:
         if not refresh_token:

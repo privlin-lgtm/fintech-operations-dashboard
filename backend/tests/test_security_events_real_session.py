@@ -398,6 +398,24 @@ async def test_repeating_a_reuse_does_not_disturb_other_sessions(real_client, co
     assert (await real_client.get("/api/v1/auth/me", headers=bearer)).status_code == 200
 
 
+async def test_reuse_is_recorded_even_if_the_session_cannot_be_ended(
+    real_client, committed_user, monkeypatch
+):
+    monkeypatch.setattr("app.repositories.base.LOCK_TIMEOUT_MS", 200)
+    _, first = await _login_session(real_client, committed_user.email)
+    second = (await _refresh(real_client, first)).cookies["refresh_token"]
+    await _age_revocations(committed_user.id)
+    async with AsyncSessionLocal() as holder:
+        await holder.get(User, committed_user.id, with_for_update={"key_share": True})
+        assert (await _refresh(real_client, first)).status_code == 401
+
+    async with AsyncSessionLocal() as session:
+        reasons = await _audit_reasons(session, committed_user.id, "refresh_rejected")
+    assert reasons == ["reused"]
+    assert (await _refresh(real_client, first)).status_code == 401  # tries again
+    assert (await _refresh(real_client, second)).status_code == 401
+
+
 async def test_requests_that_overlap_a_refresh_do_not_end_the_session(real_client, committed_user):
     """Browsers without Web Locks can send the same token from two tabs."""
     _, first = await _login_session(real_client, committed_user.email)
@@ -422,6 +440,46 @@ async def test_sign_in_ends_the_session_whose_cookie_it_replaces(
     assert signed_in.status_code == 200
     assert (await _refresh(real_client, refreshed.cookies["refresh_token"])).status_code == 401
     assert (await _refresh(real_client, signed_in.cookies["refresh_token"])).status_code == 200
+
+
+async def test_sign_in_over_a_session_is_audited(real_client, committed_user, other_user):
+    """Otherwise nothing would explain why the first user's session ended."""
+    _, replaced = await _login_session(real_client, committed_user.email)
+    await _login_over(real_client, other_user.email, replaced)
+    await _login_over(real_client, other_user.email, replaced)  # already over
+    async with AsyncSessionLocal() as session:
+        rows = await session.execute(
+            select(AuditLog.actor_id, AuditLog.resource_id).where(
+                AuditLog.action == "session_replaced", AuditLog.resource_id == committed_user.id
+            )
+        )
+        assert rows.all() == [(other_user.id, committed_user.id)]
+
+
+async def test_sign_out_during_a_sign_in_leaves_the_new_cookie_alone(
+    real_client, committed_user, other_user, monkeypatch
+):
+    """The sign-out left the browser with the old cookie, but is answered after
+    the sign-in in another tab has set a new one."""
+    bearer, old = await _login_session(real_client, committed_user.email)
+    old_session_ended, finish_sign_in = asyncio.Event(), asyncio.Event()
+    issue_tokens = AuthService._issue_tokens
+
+    async def paused_issue_tokens(self, *args, **kwargs):
+        old_session_ended.set()
+        await finish_sign_in.wait()
+        return await issue_tokens(self, *args, **kwargs)
+
+    monkeypatch.setattr(AuthService, "_issue_tokens", paused_issue_tokens)
+    sign_in = asyncio.create_task(_login_over(real_client, other_user.email, old))
+    await asyncio.wait_for(old_session_ended.wait(), timeout=5)
+    sign_out = asyncio.create_task(_logout(real_client, bearer, old))
+    await asyncio.sleep(0.3)  # long enough for the sign-out to reach the database
+    finish_sign_in.set()
+    signed_in, signed_out = await asyncio.gather(sign_in, sign_out)
+
+    assert (signed_in.status_code, signed_out.status_code) == (200, 204)
+    assert "set-cookie" not in signed_out.headers
 
 
 async def test_sign_in_ends_the_access_token_of_the_session_it_replaces(
