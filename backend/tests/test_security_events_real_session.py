@@ -416,6 +416,26 @@ async def test_reuse_is_recorded_even_if_the_session_cannot_be_ended(
     assert (await _refresh(real_client, second)).status_code == 401
 
 
+async def test_reuse_is_recorded_even_if_the_request_fails(
+    real_client, committed_user, monkeypatch
+):
+    """The caller may also hang up while the session is being ended."""
+
+    async def fail(*args):
+        raise RuntimeError("connection lost")
+
+    _, first = await _login_session(real_client, committed_user.email)
+    await _refresh(real_client, first)
+    await _age_revocations(committed_user.id)
+    monkeypatch.setattr(AuthService, "_end_session", fail)
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await _refresh(real_client, first)
+
+    async with AsyncSessionLocal() as session:
+        reasons = await _audit_reasons(session, committed_user.id, "refresh_rejected")
+    assert reasons == ["reused"]
+
+
 async def test_requests_that_overlap_a_refresh_do_not_end_the_session(real_client, committed_user):
     """Browsers without Web Locks can send the same token from two tabs."""
     _, first = await _login_session(real_client, committed_user.email)

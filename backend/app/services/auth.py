@@ -1,4 +1,3 @@
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from uuid import UUID, uuid4
@@ -183,25 +182,25 @@ class AuthService:
         user_id, token_id = token.user_id, token.id  # unloaded if ending the session fails
         recorded = await self.audit_repo.has_refresh_rejected(token_id)
         ended = False
-        if replaced and not overlapped:
-            # If the user's row is busy, still record the use; the next one tries again.
-            with suppress(ConflictError):
-                ended = await self._end_session(token)
-        if ended:
-            await commit_before_error(self.refresh_token_repo.session)
-
-        if ended or not recorded:
-            self.audit_repo.record_security_event(
-                actor_id=user_id,
-                action="refresh_rejected",
-                resource_type="refresh_token",
-                resource_id=token_id,
-                metadata={
-                    # "signed_out" is usually a request that was already under way.
-                    "reason": "reused" if replaced else "signed_out",
-                    "session_ended": ended,
-                },
-            )
+        try:
+            if replaced and not overlapped and await self._end_session(token):
+                await commit_before_error(self.refresh_token_repo.session)
+                ended = True
+        except ConflictError:
+            pass  # the user's row is busy; the next use tries again
+        finally:
+            if ended or not recorded:
+                self.audit_repo.record_security_event(
+                    actor_id=user_id,
+                    action="refresh_rejected",
+                    resource_type="refresh_token",
+                    resource_id=token_id,
+                    metadata={
+                        # "signed_out" is usually a request that was already under way.
+                        "reason": "reused" if replaced else "signed_out",
+                        "session_ended": ended,
+                    },
+                )
 
     async def _end_session(self, token: RefreshToken) -> bool:
         """Ends the session the token came from; False if it was already over.
